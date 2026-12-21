@@ -133,6 +133,7 @@ https://raw.githubusercontent.com/你的用户名/你的仓库名/master/feed.xm
 
 <!-- INSERT -->
 - [20261221](./news/20261221.md)
+- [20261221](./news/20261221.md)
 - [20261220](./news/20261220.md)
 - [20261219](./news/20261219.md)
 - [20261218](./news/20261218.md)
