@@ -57,6 +57,125 @@ jobs:
           # 3. 把样式表和正文内容合并，生成最终要发送的 html
           cat style_block.html raw_body.html > email_body.html
 
+      - name: 将三个评论栏目的昨日文章并入早报
+        run: |
+          cp email_body.html "$RUNNER_TEMP/daily-email.html"
+          python3 - "$RUNNER_TEMP/daily-email.html" --date "${NEWS_DATE:0:4}-${NEWS_DATE:4:2}-${NEWS_DATE:6:2}" <<'PYTHON'
+          """Append the previous Beijing calendar day's three commentary feeds to a news email."""
+
+          import argparse
+          import re
+          import time
+          from datetime import date, datetime, timedelta, timezone
+          from html import escape
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.error import URLError
+          from urllib.parse import urlsplit
+          from urllib.request import Request, urlopen
+          from xml.etree import ElementTree as ET
+
+
+          BEIJING = timezone(timedelta(hours=8))
+          FEEDS = {"浙江宣传": "zjxc.xml", "人民日报评论": "rmrb_comment.xml", "人民锐评": "rmrp.xml"}
+          BASE = "https://raw.githubusercontent.com/boxiaoyi/rmrp-rss/main/"
+
+
+          class ArticleText(HTMLParser):
+              """Keep paragraphs of text without embedding remote HTML or tracking images."""
+
+              def __init__(self):
+                  super().__init__()
+                  self.parts = []
+                  self.hidden = 0
+
+              def handle_starttag(self, tag, attrs):
+                  if tag in ("script", "style"):
+                      self.hidden += 1
+                  if tag in ("p", "div", "li", "br", "h2", "h3"):
+                      self.parts.append("\n")
+
+              def handle_endtag(self, tag):
+                  if tag in ("script", "style") and self.hidden:
+                      self.hidden -= 1
+                  if tag in ("p", "div", "li", "h2", "h3"):
+                      self.parts.append("\n")
+
+              def handle_data(self, data):
+                  if not self.hidden:
+                      self.parts.append(data)
+
+              def paragraphs(self):
+                  return "".join(f"<p>{escape(line.strip())}</p>" for line in
+                                 "".join(self.parts).splitlines() if line.strip())
+
+
+          def fetch_feed(filename):
+              request = Request(BASE + filename, headers={"User-Agent": "daily-commentary-digest/1"})
+              for attempt in range(3):
+                  try:
+                      with urlopen(request, timeout=15) as response:
+                          channel = ET.fromstring(response.read()).find("channel")
+                      if channel is None or channel.find("item") is None:
+                          raise ValueError("订阅源为空或格式异常")
+                      return channel.findall("item")
+                  except (OSError, URLError, ET.ParseError, ValueError):
+                      if attempt == 2:
+                          raise
+                      time.sleep(2 ** attempt)
+
+
+          def make_digest(day, read_feed=fetch_feed):
+              blocks = [f'<hr><h1>昨日时政评论 · {day.isoformat()}</h1>']
+              for name, filename in FEEDS.items():
+                  blocks.append(f"<h2>{name}</h2>")
+                  try:
+                      items = read_feed(filename)
+                  except (OSError, URLError, ET.ParseError, ValueError):
+                      print(f"::warning::{name}订阅源读取失败")
+                      blocks.append("<p>本次读取失败，未取得本栏目内容。</p>")
+                      continue
+                  seen = set()
+                  for item in items:
+                      if (item.findtext("pubDate") or "").strip() != day.isoformat():
+                          continue
+                      title = (item.findtext("title") or "").strip()
+                      link = (item.findtext("link") or "").strip()
+                      key = link or title
+                      if not key or key in seen:
+                          continue
+                      seen.add(key)
+                      body = ArticleText()
+                      body.feed(item.findtext("description") or "")
+                      body.close()
+                      blocks.extend([f"<h3>{escape(title)}</h3>", body.paragraphs()])
+                      if urlsplit(link).scheme in ("https", "http") and urlsplit(link).netloc:
+                          blocks.append(f'<p><a href="{escape(link, quote=True)}">阅读原文</a></p>')
+                  if not seen:
+                      blocks.append("<p>截至发信时，订阅源暂无该日文章。</p>")
+              return "\n".join(blocks)
+
+
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument("html", type=Path, help="现有新闻联播邮件 HTML 正文文件")
+              parser.add_argument("--date", type=date.fromisoformat, help="指定稿件日期（YYYY-MM-DD）")
+              args = parser.parse_args()
+              day = args.date or (datetime.now(BEIJING).date() - timedelta(days=1))
+              original = args.html.read_text(encoding="utf-8")
+              marker = f"<!-- daily-commentary-{day.isoformat()} -->"
+              if marker in original:
+                  return
+              end = re.search(r"</body\s*>|</html\s*>", original, re.I)
+              pos = end.start() if end else len(original)
+              merged = original[:pos] + "\n" + marker + "\n" + make_digest(day) + "\n" + original[pos:]
+              args.html.write_text(merged, encoding="utf-8")
+
+
+          if __name__ == "__main__":
+              main()
+          PYTHON
+
       # ================= 邮件处理 3：发送精美邮件 =================
       - name: Send email with news
         uses: dawidd6/action-send-mail@v4
@@ -66,10 +185,10 @@ jobs:
           secure: true
           username: ${{ secrets.MAIL_USERNAME }}
           password: ${{ secrets.MAIL_PASSWORD }}
-          subject: 新闻联播文字稿 - ${{ env.SUBJECT_DATE }}
+          subject: 新闻联播与时政评论 - ${{ env.SUBJECT_DATE }}
           from: 新闻联播小助手
           bcc: ${{ secrets.MAIL_TO }}
-          html_body: file://email_body.html
+          html_body: file://${{ runner.temp }}/daily-email.html
 
       # ================= 最后一步：保存并推送所有变更到 GitHub =================
       # ⚠️ 必须把 git commit 和 push 放在所有文件（包括邮件HTML和RSS）都生成完毕之后！
