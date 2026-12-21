@@ -1,0 +1,484 @@
+name: 浙江政务早报
+
+on:
+  schedule:
+    - cron: '0 23 * * *'  # 北京时间次日 07:00
+  workflow_dispatch:
+    inputs:
+      digest_date:
+        description: '稿件发布日期（YYYY-MM-DD），留空默认北京时间昨天'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  send:
+    name: 汇集浙江政务消息并发送独立邮件
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 确定稿件发布日期
+        env:
+          REQUESTED_DATE: ${{ inputs.digest_date }}
+        run: |
+          python - <<'PY'
+          import os
+          from datetime import date, datetime, timedelta
+          from zoneinfo import ZoneInfo
+
+          value = os.environ.get("REQUESTED_DATE", "").strip()
+          if value:
+              day = date.fromisoformat(value)
+              if day.isoformat() != value:
+                  raise ValueError("日期应为 YYYY-MM-DD")
+          else:
+              day = datetime.now(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=1)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print(f"DIGEST_DATE={day.isoformat()}", file=env)
+          PY
+
+      - name: 安装网页解析依赖
+        run: python -m pip install --disable-pip-version-check 'lxml==6.0.2'
+
+      - name: 收集报道并生成邮件
+        run: |
+          python - <<'ZJ_GOV_DIGEST_PY'
+          """Build a dated Zhejiang government news digest from publisher and government pages."""
+          import html as markup
+          import os
+          import re
+          import time
+          from collections import Counter, defaultdict
+          from concurrent.futures import ThreadPoolExecutor
+          from dataclasses import dataclass, replace
+          from datetime import date, datetime, timedelta
+          from pathlib import Path
+          from urllib.parse import urldefrag, urljoin, urlsplit
+          from urllib.error import HTTPError, URLError
+          from urllib.request import Request, urlopen
+          from zoneinfo import ZoneInfo
+
+          from lxml import html
+          """Public municipal news lists. Direct government article links are present on
+          the portals' front pages even where their section indexes require JavaScript.
+          """
+
+          CITY_SOURCES = [
+              ("杭州市政府", "杭州", "city", "https://www.hangzhou.gov.cn/",
+               r"hangzhou\.gov\.cn/col/col81225[89]/art/\d{4}/art_[\da-f]+\.html"),
+              ("杭州网·时政要闻", "杭州", "city", "https://hznews.hangzhou.com.cn/xinzheng/yaolan/node_15890.html",
+               r"hznews\.hangzhou\.com\.cn/xinzheng/[^?#]+/content_\d+\.htm"),
+              ("宁波市政府", "宁波", "city", "https://www.ningbo.gov.cn/",
+               r"ningbo\.gov\.cn/col/col1229099763/art/\d{4}/art_[\da-f]+\.html"),
+              ("中国宁波网·时政经济", "宁波", "city", "https://nbnews.cnnb.com.cn/sz/",
+               r"cnnb\.com\.cn/yongpai/static_pages/news/\d{4}/\d{2}/\d{2}/[\da-f]+\.html"),
+              ("温州市政府", "温州", "city", "https://www.wenzhou.gov.cn/",
+               r"wenzhou\.gov\.cn/col/col(?:1217830|1227632)/art/\d{4}/art_[\da-f]+\.html"),
+              ("温州网·市委书记报道集", "温州", "local_leader", "https://news.66wz.com/zzfbdj/",
+               r"news\.66wz\.com/system/\d{4}/\d{2}/\d{2}/\d+\.shtml"),
+              ("嘉兴市政府", "嘉兴", "city", "https://www.jiaxing.gov.cn/",
+               r"jiaxing\.gov\.cn/col/col1578777/art/\d{4}/art_[\da-f]+\.html"),
+              ("湖州市政府", "湖州", "city", "https://www.huzhou.gov.cn/",
+               r"huzhou\.gov\.cn/col/col1229213481/art/\d{4}/art_[\da-f]+\.html"),
+              ("绍兴市政府", "绍兴", "city", "https://www.sx.gov.cn/",
+               r"sx\.gov\.cn/col/col1462938/art/\d{4}/art_[\da-f]+\.html"),
+              ("金华市政府·政务活动", "金华", "city", "https://www.jinhua.gov.cn/",
+               r"share\.jcy\.jinhua\.com\.cn/c/\d{6}/ART[\w]+\.html"),
+              ("衢州市政府", "衢州", "city", "https://www.qz.gov.cn/",
+               r"qz\.gov\.cn/col/col1229707050/art/\d{4}/art_[\da-f]+\.html"),
+              ("舟山市政府", "舟山", "city", "https://www.zhoushan.gov.cn/",
+               r"zhoushan\.gov\.cn/col/col(?:1229810541|1229810549)/art/\d{4}/art_[\da-f]+\.html"),
+              ("台州市政府", "台州", "city", "https://www.zjtz.gov.cn/",
+               r"zjtz\.gov\.cn/col/col(?:1229049733|1229188345)/art/\d{4}/art_[\da-f]+\.html"),
+              ("丽水市政府", "丽水", "city", "https://www.lishui.gov.cn/",
+               r"lishui\.gov\.cn/col/col1229218389/art/\d{4}/art_[\da-f]+\.html"),
+          ]
+          # Joint events are sometimes filed under the other leader's column.
+          LEADER_LINK = r"/gaoceng_developments/(?:wangh/whzxbd|liujie/zxbd)/\d{6}/t\d{8}_\d+\.shtml"
+
+          PROV_SOURCES = [
+              (
+                  "浙江在线·省委书记活动报道",
+                  "浙江省",
+                  "leader",
+                  "https://zjnews.zjol.com.cn/gaoceng_developments/wangh/whzxbd/",
+                  LEADER_LINK,
+              ),
+              (
+                  "浙江在线·省长活动报道",
+                  "浙江省",
+                  "leader",
+                  "https://zjnews.zjol.com.cn/gaoceng_developments/liujie/zxbd/",
+                  LEADER_LINK,
+              ),
+              (
+                  "浙江日报数字报",
+                  "全省",
+                  "paper",
+                  "https://zjrb.zjol.com.cn/html/%Y-%m/%d/zjrbindex.htm",
+                  r"content_\d+\.htm(?:\?|$)",
+              ),
+          ]
+          """Verified press conference indexes. Links are matched after URL resolution."""
+
+          PRESS_SOURCES = [
+              (
+                  "浙江省人民政府 · 新闻发布会",
+                  "浙江省",
+                  "press",
+                  "https://www.zj.gov.cn/",
+                  r"/col/col1229823373/xwfbhbzlm433/art/\d{4}/art_[0-9a-f]+\.html",
+              ),
+              (
+                  "宁波市政府新闻办公室 · 发布会实录",
+                  "宁波",
+                  "press",
+                  "https://www.cnnb.com.cn/nbzfxwfbh/fbhsl/index.shtml",
+                  r"/nbzfxwfbh/system/\d{4}/\d{2}/\d{2}/\d+\.shtml",
+              ),
+              (
+                  "温州市人民政府 · 新闻发布会",
+                  "温州",
+                  "press",
+                  "https://www.wenzhou.gov.cn/col/col1227632/index.html",
+                  r"/col/col1227632/art/\d{4}/art_[0-9a-f]+\.html",
+              ),
+              (
+                  "舟山市人民政府 · 新闻发布",
+                  "舟山",
+                  "press",
+                  "https://www.zhoushan.gov.cn/",
+                  r"/col/col1229810549/art/\d{4}/art_[0-9a-f]+\.html",
+              ),
+              (
+                  "温州发布厅 · 权威发布",
+                  "温州",
+                  "press",
+                  "https://wztv.66wz.com/wzfbt/qwfb/",
+                  r"/system/\d{4}/\d{2}/\d{2}/\d+\.shtml",
+              ),
+          ]
+
+          LEAD = re.compile(r"书记|省长|市长|县长|区长|省委|市委|市政府|省政府|县委|区委|王浩|刘捷")
+          SPEAKER = re.compile(r"(?:省委|市委|县委|区委)(?:副?书记|常委)|(?:副?省长|副?市长|副?区长|副?县长)|王浩|刘捷")
+          ACTION = re.compile(r"讲话|发言|强调|指出|提出|主持|部署|要求|调研|走访|宣讲|致辞|座谈|会见|考察|出席|召开|会议")
+          MEETING = re.compile(r"(?:省|市|县|区)(?:委常委会|委全会|政府常务会议|政府工作报告|委经济工作会议)|全体会议|常委会会议")
+          VISIT = re.compile(r"^[\u4e00-\u9fff]{2,4}(?:主持召开|专题调研|在.{1,12}(?:调研|检查|督导))")
+          BRIEF = re.compile(r"新闻发布会|新闻发布厅|记者见面会|记者招待会|答记者问|吹风会|新闻通气会")
+          PREVIEW = re.compile(r"预告|将于.{0,30}(?:举行|召开)|(?:将举行|即将召开|将召开).{0,28}(?:发布会|吹风会)")
+          GUIDE = re.compile(r"政策解读|工作部署|民生实事|试点经验|现场推进会|改革举措|实施方案|经验做法|规划发布|公共服务|基层治理")
+          LOCAL = re.compile(r"浙江|杭州|宁波|温州|嘉兴|湖州|绍兴|金华|衢州|舟山|台州|丽水|我省|全省|省委书记")
+          IMPORTANT = re.compile(r"强调|指出|我们将|下一步|重点|部署|提出|回答|记者[：:]|措施|着力|具体|推进")
+          GROUPS = ["领导讲话与调研", "新闻发布会与答问", "重要会议与地方治理"]
+          DATE_RX = re.compile(r"(?<!\d)(20\d{2})[-年/.](\d{1,2})[-月/.](\d{1,2})(?:日)?(?!\d)")
+          DATE_NAME = re.compile(r"pub(?:lish)?(?:date|time)|published_time|publication_date|datepublished|^date$|^发布时间$", re.I)
+          BODY_XPATH = "//*[@id='zoom' or @id='ozoom' or @id='UCAP-CONTENT' or @id='article' or @id='articleContent' or @id='articleText' or @id='contentText' or @id='ivs_content' or @id='zoomcon' or @id='artibody' or @id='contentArea' or @id='content_area'] | //*[" + " or ".join("contains(concat(' ',normalize-space(@class),' '),' "+c+" ')" for c in ("artCon","TRS_Editor","article-content","article_content","main-article-content","article-con","articleContent","bty-js-content","RM_News_Content","news_txt","contentText","content-article","articleText","content-detail","text_con","article-body","articleBody")) + "] | //article"
+
+          @dataclass(frozen=True)
+          class Item:
+              title: str
+              url: str
+              source: str
+              region: str
+              kind: str
+              day: date | None = None
+
+          def clean(s):
+              return " ".join((s or "").split()).strip()
+
+          def text(node):
+              return clean("".join(node.itertext()))
+
+          def parse_day(value):
+              match = DATE_RX.search(value or "")
+              if match:
+                  try:
+                      return date(*map(int, match.groups()))
+                  except ValueError:
+                      pass
+              return None
+
+          def url_date(url):
+              path = urlsplit(url).path
+              if urlsplit(url).hostname=="share.jcy.jinhua.com.cn":
+                  match=re.search(r"/c/(\d{6})/", path)
+                  if match:
+                      try:
+                          return datetime.strptime(match[1],"%y%m%d").date()
+                      except ValueError:
+                          pass
+              found = parse_day(path)
+              if found:
+                  return found
+              found = re.search(r"(?:/|t)(20\d{2})(\d{2})(\d{2})(?=[_/.-])|/(20\d{2})/(\d{2})(\d{2})/", path)
+              if found:
+                  try:
+                      return date(*map(int, (v for v in found.groups() if v)))
+                  except ValueError:
+                      pass
+              return None
+
+          def load(url):
+              request = Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; ZhejiangDailyReader/1.0)", "Accept":"text/html,application/xhtml+xml"})
+              for attempt in range(2):
+                  try:
+                      with urlopen(request, timeout=12) as reply:
+                          raw = reply.read(5_000_001)
+                          charset = reply.headers.get_content_charset()
+                      break
+                  except HTTPError as exc:
+                      if attempt or exc.code not in (500, 502, 503, 504):
+                          raise
+                  except (URLError, TimeoutError, ConnectionError):
+                      if attempt:
+                          raise
+                  time.sleep(1)
+              if len(raw) > 5_000_000:
+                  raise ValueError("页面过大")
+              for enc in dict.fromkeys(["utf-8-sig", charset, "gb18030"]):
+                  if not enc:
+                      continue
+                  try:
+                      return html.fromstring(raw.decode(enc))
+                  except (UnicodeError, LookupError):
+                      continue
+              raise ValueError("无法解析网页编码")
+
+          def list_date(anchor):
+              for node in [anchor, anchor.getparent(), anchor.getparent().getparent()]:
+                  if node is None:
+                      continue
+                  # Do not borrow the first date from an entire listing or menu.
+                  if len(node.xpath(".//a[@href]")) > 1:
+                      break
+                  value = node.text_content()
+                  if len(value) < 330:
+                      day = parse_day(value)
+                      if day:
+                          return day
+              return None
+
+          def scan(source, target):
+              label, region, kind, url_template, pattern = source
+              page = target.strftime(url_template) if kind=="paper" else url_template
+              entries = {}
+              try:
+                  for _ in range(3):
+                      doc = load(page)
+                      seen_dates, matched, next_link = [], 0, None
+                      for a in doc.xpath("//a[@href]"):
+                          href = urldefrag(urljoin(page, (a.get("href") or "").strip()))[0]
+                          plain = text(a)
+                          if urlsplit(href).scheme not in ("http","https") or not urlsplit(href).hostname:
+                              continue
+                          if plain in ("下一页","下页","下一頁") and href!=page and urlsplit(href).netloc==urlsplit(page).netloc:
+                              next_link=href
+                          if not re.search(pattern, href, re.I):
+                              continue
+                          title = clean(a.get("title") or plain).lstrip("·• ")
+                          if kind=="press" and len(title)<4:
+                              title="发布会信息"
+                          if len(title)<4 or len(title)>300:
+                              continue
+                          if href.startswith("http://") and urlsplit(href).hostname==urlsplit(page).hostname and page.startswith("https://"):
+                              href="https://"+href[7:]
+                          matched += 1
+                          day = list_date(a) or url_date(href)
+                          if kind=="paper":
+                              day=target
+                          if day:
+                              seen_dates.append(day)
+                          if day and day!=target:
+                              continue
+                          if not day and kind=="city" and not (LEAD.search(title) or ACTION.search(title) or BRIEF.search(title) or GUIDE.search(title) or MEETING.search(title)):
+                              continue
+                          entries.setdefault(href,Item(title,href,label,region,kind,day))
+                      if not matched:
+                          return list(entries.values()),label+"（页面没有可识别的文章目录）"
+                      if not next_link or kind=="paper" or not seen_dates or min(seen_dates)<target:
+                          break
+                      page=next_link
+                  return list(entries.values()),None
+              except Exception as exc:
+                  return list(entries.values()), label+"（"+type(exc).__name__+"）"
+
+          def published(doc):
+              for node in doc.xpath("//meta[@content]"):
+                  if DATE_NAME.search(node.get("name") or node.get("property") or node.get("itemprop") or ""):
+                      d=parse_day(node.get("content"))
+                      if d:
+                          return d
+              for node in doc.xpath("//time[@datetime]"):
+                  d=parse_day(node.get("datetime"))
+                  if d:
+                      return d
+              for s in doc.xpath("//text()[contains(.,'发布时间') or contains(.,'发布日期') or contains(.,'稿源') or contains(.,'来源')]"):
+                  if len(s)<190:
+                      d=parse_day(s)
+                      if d:
+                          return d
+                      p=s.getparent()
+                      parent=p.getparent() if p is not None else None
+                      if parent is not None:
+                          value=text(parent)
+                          if len(value)<175 and (d:=parse_day(value)):
+                              return d
+              return None
+
+          def body_lines(doc):
+              def lines(node):
+                  values = [text(x) for x in node.xpath(".//p|.//li[not(.//p)]")]
+                  if not any(len(v)>25 for v in values):
+                      for tag in node.xpath(".//br"):
+                          tag.tail="\n"+(tag.tail or "")
+                      values = [clean(v) for v in node.text_content().splitlines()]
+                  return list(dict.fromkeys(v for v in values if len(v)>=12 and not re.match(r"^(?:版权|责任编辑|打印本页|关闭窗口|扫一扫|相关链接|点击进入)",v)))
+              best=[]
+              for node in doc.xpath(BODY_XPATH):
+                  ps=lines(node)
+                  if ps and sum(map(len,ps))>sum(map(len,best)):
+                      best=ps
+              if not best:
+                  best = [text(node.getparent()) for node in doc.xpath("//span[normalize-space(text())='摘要：' or normalize-space(text())='发布人：']") if node.getparent() is not None and len(text(node.getparent()))>9]
+              if not best:
+                  best=[text(p) for p in doc.xpath("//p[not(ancestor::nav or ancestor::footer or ancestor::header)]") if len(text(p))>=30 and not re.search("版权所有|主办单位|ICP备案",text(p))]
+              return best
+
+          def classify(item,title,opening,content):
+              first=title+" "+opening
+              if item.kind=="paper" and not LOCAL.search(first+" "+content[:500]):
+                  return None
+              if item.kind=="press" or BRIEF.search(title) or BRIEF.search(opening):
+                  if PREVIEW.search(title) or (PREVIEW.search(opening[:190]) and not re.search(r"会上|会上介绍|会上指出|会议指出|会后",opening[:190])):
+                      return None
+                  if re.search(r"实录|文字直播|答记者问",title) or (re.search("记者[：:]|记者提问[：:]|[？?]",content) and re.search(r"回答[：:]|答[：:]|谢谢.{0,6}提问",content)):
+                      return GROUPS[1],"实录或答问"
+                  return GROUPS[1],"发布会报道或活动信息"
+              if item.kind in ("leader","local_leader") or (item.kind=="city" and VISIT.search(title)) or (LEAD.search(title) and ACTION.search(title)) or any(SPEAKER.search(sentence) and ACTION.search(sentence) for sentence in re.split(r"[。！？；]",opening)):
+                  if re.search("全文|讲话摘编|讲话摘录",title) and re.search("讲话|发言|致辞",title):
+                      return GROUPS[0], "讲话原文" if "全文" in title else "讲话摘编"
+                  return GROUPS[0],"活动报道"
+              if MEETING.search(first) or GUIDE.search(title):
+                  return GROUPS[2],"会议或治理报道"
+              return None
+
+          def excerpts(lines):
+              useful=[p for p in lines if not re.search(r"(?:摄|供图)[。.]?$",p)]
+              if not useful:
+                  useful=lines
+              picks=[]
+              if useful:
+                  picks.append(useful[0])
+              for p in useful[1:]:
+                  if IMPORTANT.search(p) or BRIEF.search(p) or re.search(r"记者[：:]|提问",p):
+                      picks.append(p)
+                  if len(picks)==3: break
+              if len(picks)<2 and len(useful)>1: picks.append(useful[1])
+              return [p if len(p)<=155 else p[:155]+"…" for p in picks]
+
+          def detail(item,target):
+              try:
+                  doc=load(item.url)
+                  for node in doc.xpath("//script|//style|//noscript"):
+                      node.drop_tree()
+                  day=published(doc) or item.day
+                  if not day:
+                      return None,"日期无法核实"
+                  if day!=target:
+                      return None,None
+                  titles=[clean(v) for v in doc.xpath("//meta[translate(@name,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')='articletitle']/@content")]
+                  if titles and titles[0]:
+                      item=replace(item,title=titles[0])
+                  lines=body_lines(doc)
+                  header=clean(" ".join(text(n) for n in doc.xpath("//*[contains(@class,'main-article-alltitle')]")))[:330]
+                  first=" ".join(lines)[:380]
+                  classified=classify(item,item.title,header+" "+first," ".join(lines)[:6000])
+                  if not classified: return None,None
+                  extra=[]
+                  if item.kind=="press":
+                      for a in doc.xpath("//a[@href]"):
+                          label=text(a)
+                          href=urljoin(item.url,a.get("href"))
+                          qa_link=bool(re.search("详细实录|文字实录|文字直播|答记者问|点击.{0,4}详情",label) and len(label)<=45)
+                          if item.source.startswith("宁波市政府新闻办公室") and "？" in label and "/nbzfxwfbh/system/" in href:
+                              qa_link=True
+                          if qa_link and urlsplit(href).scheme in ("http","https") and href!=item.url and (label,href) not in extra:
+                              extra.append((label,href))
+                          if len(extra)==5: break
+                  return (item,classified,excerpts(lines),extra), None if lines else "正文未解析"
+              except Exception:
+                  if item.day==target:
+                      cl=classify(item,item.title,"","")
+                      if cl: return (item,cl,[],[]),"正文请求失败"
+                  return None,"正文请求失败"
+
+          def report(day, sources):
+              errors=[]
+              items={}
+              def priority(v): return {"press":0,"local_leader":1,"leader":1,"city":2,"paper":3}.get(v.kind,4)
+              with ThreadPoolExecutor(max_workers=6) as pool:
+                  for found,error in pool.map(lambda s:scan(s,day),sources):
+                      if error: errors.append(error)
+                      for item in found:
+                          k=item.url.partition("://")[-1].split("?div=")[0]
+                          if k not in items or priority(item)<priority(items[k]): items[k]=item
+              sections=defaultdict(list)
+              failures=Counter()
+              seen=set()
+              with ThreadPoolExecutor(max_workers=8) as pool:
+                  for item,(row,error) in zip(items.values(),pool.map(lambda it:detail(it,day),items.values())):
+                      if error: failures[item.source+"·"+error]+=1
+                      if not row: continue
+                      it,(group,kind),extracts,extra=row
+                      key=re.sub(r"[\W_]+","",it.title)
+                      if key in seen: continue
+                      seen.add(key)
+                      sections[group].append(row)
+              esc=markup.escape
+              link=lambda url,title: '<a href="'+esc(url,quote=True)+'">'+esc(title)+'</a>'
+              out=["<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'></head><body>",f"<h1>浙江政务早报 · {day.isoformat()}</h1>",
+                   f"<p>按北京时间的公开刊发日期筛选，共 {len(seen)} 条。正文为来源摘录，点击标题可读原文。</p>"]
+              for group in GROUPS:
+                  rows=sections[group]
+                  out.append(f"<h2>{group}（{len(rows)}）</h2>")
+                  if not rows: out.append("<p>本次可核实的来源中暂无该类条目。</p>")
+                  for it,(_,kind),extracts,extra in sorted(rows,key=lambda row:(priority(row[0]),row[0].region,row[0].title)):
+                      out.extend(["<h3>"+link(it.url,it.title)+"</h3>",f"<p>{esc(it.region)} · {esc(it.source)} · {kind}</p>"])
+                      for p in extracts: out.append("<p>"+esc(p)+"</p>")
+                      if not extracts: out.append("<p>正文请从标题链接查看。</p>")
+                      for label,url in extra: out.append("<p>"+link(url,label)+"</p>")
+              if errors or failures:
+                  out.append("<hr><p>来源提示："+esc("；".join(errors+[f"{k} {v} 条" for k,v in sorted(failures.items())]))+"。当日内容可能不全。</p>")
+              print(f"{day}: {len(sources)} 个栏目，{len(items)} 个候选，{len(seen)} 条入选，{len(errors)} 个目录异常。")
+              if errors: print("目录异常："+", ".join(errors))
+              return "\n".join(out+["</body></html>"])
+
+          def main():
+              day_text=os.getenv("DIGEST_DATE","").strip()
+              day=date.fromisoformat(day_text) if day_text else datetime.now(ZoneInfo("Asia/Shanghai")).date()-timedelta(days=1)
+              output=Path(os.environ["RUNNER_TEMP"])/"zhejiang-government.html"
+              output.write_text(report(day,PROV_SOURCES+PRESS_SOURCES+CITY_SOURCES),encoding="utf-8")
+
+          if __name__=="__main__":
+              main()
+          ZJ_GOV_DIGEST_PY
+          test -s "$RUNNER_TEMP/zhejiang-government.html"
+
+      - name: 发送浙江政务早报
+        uses: dawidd6/action-send-mail@v4
+        with:
+          server_address: smtp.qq.com
+          server_port: 465
+          secure: true
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_PASSWORD }}
+          bcc: ${{ secrets.MAIL_TO }}
+          from: 浙江政务早报
+          subject: 【浙江政务早报】${{ env.DIGEST_DATE }} 领导讲话、新闻发布会与地方要闻
+          html_body: file://${{ runner.temp }}/zhejiang-government.html
