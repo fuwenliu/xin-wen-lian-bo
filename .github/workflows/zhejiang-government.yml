@@ -2,7 +2,8 @@ name: 浙江政务早报
 
 on:
   schedule:
-    - cron: '0 23 * * *'  # 北京时间次日 07:00
+    - cron: '49 22 * * *'  # 北京时间 06:49 预先准备
+    - cron: '17,47 23 * * *'  # 北京时间 07:17 和 07:47 检查漏发
   workflow_dispatch:
     inputs:
       digest_date:
@@ -13,11 +14,169 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: zhejiang-government-mail
+  cancel-in-progress: false
+
 jobs:
+  issue:
+    name: 核对本期投递记录
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      actions: read
+    outputs:
+      send: ${{ steps.check.outputs.send }}
+      day: ${{ steps.check.outputs.day }}
+      release_at: ${{ steps.check.outputs.release_at }}
+      marker: ${{ steps.check.outputs.marker }}
+    steps:
+      - name: 按北京时间和栏目核对已发送记录
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAIL_KIND: zhejiang
+          MAIL_WORKFLOW: zhejiang-government.yml
+          REQUESTED_DATE: ${{ inputs.digest_date }}
+        run: |
+          python3 - <<'MAIL_GUARD_PY'
+          """Identify the issue and check for a successful delivery before sending."""
+          import json
+          import os
+          import re
+          import time
+          from datetime import date, datetime, time as wall_time, timedelta, timezone
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import quote, urlencode
+          from urllib.request import Request, urlopen
+          from zoneinfo import ZoneInfo
+
+          BEIJING = ZoneInfo("Asia/Shanghai")
+          FILES = {"news": "update.yml", "zhejiang": "zhejiang-government.yml"}
+          LEGACY_SEND = {"news": "Send email with news", "zhejiang": "发送浙江政务早报"}
+
+          def instant(value):
+              return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+          class GitHub:
+              def __init__(self, env):
+                  self.base = env["GITHUB_API_URL"].rstrip("/") + "/repos/" + env["GITHUB_REPOSITORY"] + "/"
+                  self.token = env["GH_TOKEN"]
+
+              def get(self, path, params=None, log=False):
+                  url = self.base + path + ("?" + urlencode(params) if params else "")
+                  req = Request(url, headers={"User-Agent": "daily-digest-receipt", "Accept": "application/vnd.github+json",
+                                              "X-GitHub-Api-Version": "2022-11-28"})
+                  # GitHub redirects job logs to temporary signed storage. Never forward the token.
+                  req.add_unredirected_header("Authorization", "Bearer " + self.token)
+                  for attempt in range(3):
+                      delay = 2 ** attempt
+                      try:
+                          with urlopen(req, timeout=15) as response:
+                              if log:
+                                  return response.read(3_000_000).decode("utf-8-sig", errors="replace")
+                              return json.load(response)
+                      except HTTPError as exc:
+                          transient = exc.code in (408, 425, 429, 500, 502, 503, 504)
+                          if exc.code == 403 and (exc.headers.get("Retry-After") or exc.headers.get("X-RateLimit-Remaining") == "0"):
+                              transient = True
+                          if log and exc.code in (403, 404, 410) and not transient:
+                              return ""  # Old manual inputs may be unrecoverable without the job log.
+                          if not transient or attempt == 2:
+                              raise RuntimeError("GitHub 运行记录读取失败，HTTP " + str(exc.code)) from None
+                          retry = exc.headers.get("Retry-After", "")
+                          if retry.isdecimal():
+                              delay = max(delay, min(int(retry), 20))
+                      except (OSError, URLError, ValueError):
+                          if attempt == 2:
+                              raise RuntimeError("GitHub 运行记录暂时无法读取") from None
+                      time.sleep(delay)
+
+              def rows(self, path, field, params=None):
+                  page = 1
+                  while True:
+                      data = self.get(path, {**(params or {}), "per_page": 100, "page": page})[field]
+                      yield from data
+                      if len(data) < 100:
+                          return
+                      page += 1
+
+          def legacy_date(api, kind, run, job):
+              if kind == "news":
+                  date_step = next((s for s in job["steps"] if s["name"] == "确定前一天的节目日期" and s["conclusion"] == "success"), None)
+                  if date_step and date_step.get("started_at") and date_step.get("completed_at"):
+                      start, end = (instant(date_step[x]).astimezone(BEIJING).date() for x in ("started_at", "completed_at"))
+                      if start == end:
+                          return start - timedelta(days=1)
+              # Old Zhejiang workflow_dispatch takes an optional issue date. Do not infer it from the timestamp.
+              raw = api.get("actions/jobs/" + str(job["id"]) + "/logs", log=True)
+              if kind == "news":
+                  values = set(re.findall(r"(?m)(?:^|\s)NEWS_DATE:\s*(\d{8})\s*$", raw))
+                  return datetime.strptime(values.pop(), "%Y%m%d").date() if len(values) == 1 else None
+              values = set(re.findall(r"(?m)(?:^|\s)DIGEST_DATE:\s*(\d{4}-\d{2}-\d{2})\s*$", raw))
+              values.update(re.findall(r"(\d{4}-\d{2}-\d{2}):\s*\d+ 个栏目，\d+ 个候选，\d+ 条入选", raw))
+              return date.fromisoformat(values.pop()) if len(values) == 1 else None
+
+          def already_sent(api, kind, day, marker, current, now):
+              for artifact in api.rows("actions/artifacts", "artifacts", {"name": marker}):
+                  run = artifact.get("workflow_run") or {}
+                  same_repo = run.get("repository_id") == run.get("head_repository_id")
+                  if artifact["name"] == marker and not artifact["expired"] and same_repo and run.get("head_branch") == current["head_branch"]:
+                      return True
+              path = "actions/workflows/" + quote(FILES[kind]) + "/runs"
+              since = (now - timedelta(days=2)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+              recent = api.rows(path, "workflow_runs", {"branch": current["head_branch"], "created": ">=" + since})
+              # A rerun can retain an old creation date; also inspect all earlier attempts of this run.
+              runs = {r["id"]: r for r in recent if r["event"] in ("schedule", "workflow_dispatch")}
+              if int(current.get("run_attempt", 1)) > 1:
+                  runs[current["id"]] = current
+              else:
+                  runs.pop(current["id"], None)
+              exact_step = "发送早报 · " + day.isoformat()
+              for run in runs.values():
+                  for job in api.rows("actions/runs/" + str(run["id"]) + "/jobs", "jobs", {"filter": "all"}):
+                      passed = {s["name"] for s in job.get("steps", []) if s.get("conclusion") == "success"}
+                      if exact_step in passed:
+                          return True
+                      if LEGACY_SEND[kind] in passed and legacy_date(api, kind, run, job) == day:
+                          return True
+              return False
+
+          def outputs(env, api, now):
+              kind = env["MAIL_KIND"]
+              if kind not in FILES:
+                  raise ValueError("无法识别的邮件栏目")
+              run_id = env["GITHUB_RUN_ID"]
+              if not run_id.isdecimal():
+                  raise ValueError("无效的运行编号")
+              current = api.get("actions/runs/" + run_id)
+              # Use run creation, so queued runs and retries keep the same intended issue.
+              delivery_day = instant(current["created_at"]).astimezone(BEIJING).date()
+              current["run_attempt"] = max(int(current.get("run_attempt", 1)), int(env.get("GITHUB_RUN_ATTEMPT", 1)))
+              requested = env.get("REQUESTED_DATE", "").strip() if kind == "zhejiang" else ""
+              day = date.fromisoformat(requested) if requested else delivery_day - timedelta(days=1)
+              if requested and requested != day.isoformat():
+                  raise ValueError("日期应为 YYYY-MM-DD")
+              marker = "mail-receipt-v1-" + kind + "-" + day.isoformat()
+              sent = already_sent(api, kind, day, marker, current, now)
+              release = datetime.combine(delivery_day, wall_time(7), BEIJING)
+              return {"day": day.isoformat(), "issue": day.strftime("%Y%m%d"), "release_at": str(int(release.timestamp())),
+                      "send": "false" if sent else "true", "marker": marker}
+
+          if __name__ == "__main__":
+              values = outputs(os.environ, GitHub(os.environ), datetime.now(timezone.utc))
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+                  for key, value in values.items():
+                      print(key + "=" + value, file=stream)
+              print("期号 " + values["day"] + ("，已发送，本次跳过。" if values["send"] == "false" else "，待发送。"))
+          MAIL_GUARD_PY
+
   send:
+    needs: issue
+    if: needs.issue.outputs.send == 'true'
     name: 汇集浙江政务消息并发送独立邮件
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 50
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -25,23 +184,8 @@ jobs:
 
       - name: 确定稿件发布日期
         env:
-          REQUESTED_DATE: ${{ inputs.digest_date }}
-        run: |
-          python - <<'PY'
-          import os
-          from datetime import date, datetime, timedelta
-          from zoneinfo import ZoneInfo
-
-          value = os.environ.get("REQUESTED_DATE", "").strip()
-          if value:
-              day = date.fromisoformat(value)
-              if day.isoformat() != value:
-                  raise ValueError("日期应为 YYYY-MM-DD")
-          else:
-              day = datetime.now(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=1)
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-              print(f"DIGEST_DATE={day.isoformat()}", file=env)
-          PY
+          ISSUE_DATE: ${{ needs.issue.outputs.day }}
+        run: echo "DIGEST_DATE=$ISSUE_DATE" >> "$GITHUB_ENV"
 
       - name: 安装网页解析依赖
         run: python -m pip install --disable-pip-version-check 'lxml==6.0.2'
@@ -470,7 +614,929 @@ jobs:
           ZJ_GOV_DIGEST_PY
           test -s "$RUNNER_TEMP/zhejiang-government.html"
 
-      - name: 发送浙江政务早报
+      - name: 读取近期已推送的建议和备选案例
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zj-renda-history
+          key: zj-renda-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            zj-renda-history-v1-
+
+      - name: 准备建议附件的文字读取工具
+        continue-on-error: true
+        run: |
+          if ! command -v soffice >/dev/null || ! command -v pdftotext >/dev/null; then
+            timeout 75s sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=8 update -qq &&
+              timeout 150s sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=8 install -y --no-install-recommends libreoffice-writer poppler-utils
+          fi
+
+      - name: 准备杭州和宁波人大公开来源
+        run: |
+          mkdir -p "$RUNNER_TEMP/zj-renda-work"
+          cd "$RUNNER_TEMP/zj-renda-work"
+          cat > zj_pair_hangzhou.py <<'ZJ_ZJ_PAIR_HANGZHOU_PY'
+          """Same-page suggestions and responses in the Gongshu district congress archive."""
+
+          import re
+          from datetime import date
+          from urllib.request import Request, urlopen
+
+          from lxml import html as gongshu_html
+
+
+          GONGSHU_BASE = "https://www.gongshu.gov.cn/art/2018/1/20/art_1452188_"
+          # Labels follow the published answer. The source does not assign proposal numbers.
+          GONGSHU_CASES = {
+              GONGSHU_BASE + "15278592.html": ("关于加紧桃源地块基础配套设施建设的建议", "指挥部（答复原文简称）", "我部"),
+              GONGSHU_BASE + "15278825.html": ("关于针对区法院法官队伍建立心理疏导机制的建议", "拱墅区人民法院", "我院"),
+          }
+
+
+          def hangzhou_pool(day):
+              return list(GONGSHU_CASES) if day >= date(2018, 1, 20) else []
+
+
+          def hangzhou_record(url):
+              title, agency, agency_marker = GONGSHU_CASES[url]
+              req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+              with urlopen(req, timeout=12) as response:
+                  raw = response.read(2_000_001)
+              if len(raw) > 2_000_000:
+                  raise ValueError("拱墅档案页面过大")
+              doc = gongshu_html.fromstring(raw.decode("utf-8-sig"))
+              if (doc.xpath("string(//meta[@name='ArticleTitle']/@content)") != title
+                      or doc.xpath("string(//meta[@name='ColumnName']/@content)") != "建议追踪"):
+                  raise ValueError("拱墅档案的题名或栏目不符")
+              containers = doc.xpath("//div[contains(concat(' ',normalize-space(@class),' '),' text_box ')]")
+              if len(containers) != 1:
+                  raise ValueError("无法定位拱墅档案正文")
+              for br in containers[0].xpath(".//br"):
+                  br.tail = "\n" + (br.tail or "")
+              paragraphs = [p.text_content().strip() for p in containers[0].xpath(".//p")]
+              body = "\n\n".join(p for p in paragraphs if p)
+              segments = re.split(r"(?m)^\s*反馈[：:]", body, maxsplit=1)
+              if len(segments) != 2:
+                  raise ValueError("找不到拱墅档案的办理反馈")
+              proposal, reply = segments
+              if not all(label in proposal for label in ("撰写人", "背景", "建议")) or agency_marker not in reply:
+                  raise ValueError("拱墅档案未识别到成对正文")
+              # The site appends the representative's satisfaction rating after this marker.
+              reply = re.split(r"办理状态\s*[：:]", reply, maxsplit=1)[0].strip()
+              author = re.search(r"撰写人\s*[：:]\s*([^\n]+)", proposal)
+              return {
+                  "proposer": author[1].strip() if author else "",
+                  "title": title, "region": "杭州市拱墅区", "case_id": "", "agency": agency,
+                  "proposal_url": url, "reply_url": url,
+                  "proposal_text": proposal.strip(), "reply_text": reply,
+                  "published": "2018-01-20",
+              }
+          ZJ_ZJ_PAIR_HANGZHOU_PY
+          cat > zj_pair_ningbo.py <<'ZJ_ZJ_PAIR_NINGBO_PY'
+          """Read paired publications from the Ningbo municipal people's congress suggestions register."""
+          import json
+          import math
+          import re
+          import subprocess
+          import unicodedata
+          from datetime import date
+          from urllib.parse import urlencode, urljoin, urlsplit
+          from urllib.request import Request, urlopen
+
+          from lxml import html
+
+          _NB_BASE = "https://jyta.ningbo.gov.cn"
+          _NB_GRID = _NB_BASE + "/web/noindex/Noindex_gridLoadRd_grid.action"
+          _NB_DETAIL = _NB_BASE + "/web/noindex/Noindex_detailsLoadRd.action?mainDocId="
+          _NB_GUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
+
+
+          def _nb_bytes(url, limit):
+              with urlopen(Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=10) as stream:
+                  if urlsplit(stream.geturl()).netloc != "jyta.ningbo.gov.cn":
+                      raise ValueError("文档离开了宁波建议提案公开网站")
+                  data = stream.read(limit + 1)
+              if len(data) > limit:
+                  raise ValueError("文档超过大小限制")
+              return data
+
+
+          def _nb_decode(raw):
+              try:
+                  return raw.decode("utf-8-sig")
+              except UnicodeDecodeError:
+                  return raw.decode("gb18030")
+
+
+          def _nb_page(year, page):
+              query = urlencode({"jc": year, "rows": 10, "page": page})
+              data = json.loads(_nb_decode(_nb_bytes(_NB_GRID + "?" + query, 512_000)))
+              urls = []
+              for row in data["rows"]:
+                  uid = str(row.get("uuid", "")).strip()
+                  if "人大" in row.get("meetingName", "") and _NB_GUID.fullmatch(uid):
+                      urls.append(_NB_DETAIL + uid)
+              return int(data["total"]), urls
+
+
+          def ningbo_pool(day: date) -> list[str]:
+              """Include current-session proposals plus changing pages across the last five sessions."""
+              total, latest = _nb_page("", 1)
+              if total < 1:
+                  return []
+              ordinal = day.toordinal()
+              recent_count = max(1, math.ceil(total / 10))
+              recent = []
+              historical = []
+              try:
+                  recent = _nb_page("", 1 + ordinal % recent_count)[1]
+              except (OSError, ValueError, KeyError):
+                  pass
+              try:
+                  year = day.year - 1 - ordinal % 4
+                  historical_count, historical = _nb_page(year, 1)
+                  pages = math.ceil(historical_count / 10)
+                  if pages > 1:
+                      historical = _nb_page(year, 1 + (ordinal // 4) % pages)[1] or historical
+              except (OSError, ValueError, KeyError):
+                  pass
+              return list(dict.fromkeys(recent + historical + latest))
+
+
+          def _nb_flat(text):
+              return "".join(ch for ch in unicodedata.normalize("NFKC", text) if ch.isalnum())
+
+
+          def _nb_doc_text(url):
+              parsed = urlsplit(url)
+              if parsed.scheme != "https" or parsed.netloc != "jyta.ningbo.gov.cn" or not parsed.path.startswith("/uploadFile/"):
+                  raise ValueError("建议或答复未指向官方公开文档")
+              raw = _nb_bytes(url, 8_000_000)
+              if raw.startswith(b"%PDF-"):
+                  output = subprocess.run(
+                      ["pdftotext", "-layout", "-enc", "UTF-8", "-", "-"], input=raw,
+                      capture_output=True, check=True, timeout=15,
+                  )
+                  full = output.stdout.decode("utf-8").replace("\f", "\n\n")
+              elif parsed.path.lower().endswith((".html", ".htm")):
+                  doc = html.fromstring(_nb_decode(raw))
+                  for node in doc.xpath("//script|//style"):
+                      node.drop_tree()
+                  for node in doc.xpath("//br|//p|//div|//tr"):
+                      node.tail = "\n" + (node.tail or "")
+                  full = doc.text_content()
+              else:
+                  raise ValueError("不支持的建议答复文档")
+              if len(re.findall(r"[\u3400-\u9fff]", full)) < 90:
+                  raise ValueError("公开附件缺少可校验的正文文字")
+              return full.strip()
+
+
+          def ningbo_record(url: str) -> dict:
+              if not url.startswith(_NB_DETAIL) or not _NB_GUID.fullmatch(url[len(_NB_DETAIL):]):
+                  raise ValueError("需要人大建议公开详情页")
+              doc = html.fromstring(_nb_decode(_nb_bytes(url, 512_000)))
+              info = {}
+              for tr in doc.xpath("//tr"):
+                  cells = tr.xpath("./td")
+                  if len(cells) == 2:
+                      info[cells[0].text_content().strip()] = " ".join(cells[1].text_content().split())
+              meeting, number = info["会议名称"], info["案号"]
+              title, proposer = info["案由"], info["提出人"]
+              if "人大" not in meeting or not re.fullmatch(r"\d+", number) or not proposer or not title:
+                  raise ValueError("人大届次、案号或代表信息不全")
+              hosts = [s.strip() for s in doc.xpath("//text()[contains(., '主办单位')]")]
+              host = re.fullmatch(r"主办单位\s*[：:]\s*(\S+)", hosts[0]) if len(hosts) == 1 else None
+              if not host:
+                  raise ValueError("无明确主办单位")
+              agency = host[1]
+              if agency.startswith("市"):
+                  agency = "宁波" + agency
+              parts = []
+              for frame in ("contentHtml", "feedbackHtml"):
+                  src = doc.xpath(f"//iframe[@id='{frame}']/@src")
+                  if len(src) != 1 or not src[0].strip():
+                      raise ValueError("未找到成对全文")
+                  parts.append(urljoin(url, src[0].strip()))
+              if parts[0] == parts[1]:
+                  raise ValueError("两个文档链接相同")
+              proposal, reply = (_nb_doc_text(part) for part in parts)
+              original = _nb_flat(proposal)
+              response = _nb_flat(reply)
+              number_ok = re.search(r"第0*" + number + r"号(?:代表)?建议", response)
+              people = [name for name in re.split(r"[\s、,，;；]+", proposer) if len(name) >= 2]
+              title_key = _nb_flat(title)
+              if title_key not in original:
+                  raise ValueError("建议文档标题与登记案由不匹配")
+              if not number_ok or "答复" not in response or _nb_flat(meeting) not in response:
+                  raise ValueError("答复所署届次或案号不匹配")
+              if title_key not in response and not any(name in response[:900] for name in people):
+                  raise ValueError("答复的案由或代表不匹配")
+              if _nb_flat(agency.removeprefix("宁波市")) not in response:
+                  raise ValueError("答复未署登记的主办单位")
+              return {
+                  "region": "宁波市", "case_id": f"宁波市{meeting}第{number}号建议",
+                  "title": title, "agency": agency, "proposer": proposer, "case_url": url,
+                  "proposal_url": parts[0], "reply_url": parts[1],
+                  "proposal_text": proposal, "reply_text": reply,
+              }
+          ZJ_ZJ_PAIR_NINGBO_PY
+
+      - name: 准备湖州和平阳人大公开来源
+        run: |
+          mkdir -p "$RUNNER_TEMP/zj-renda-work"
+          cd "$RUNNER_TEMP/zj-renda-work"
+          cat > zj_pair_north.py <<'ZJ_ZJ_PAIR_NORTH_PY'
+          """Public proposal and response pairs from the Huzhou Municipal People's Congress."""
+          import re
+          from datetime import date
+          from urllib.error import URLError
+          from urllib.request import Request, urlopen
+
+          from lxml import html
+
+
+          _HUZHOU = "https://szrd.huzhou.gov.cn/yajy/front/"
+          _HUZHOU_DETAIL = _HUZHOU + "rdyaview.do?iid="
+          _HUZHOU_SEEDS = (5087, 4541, 5059, 2714, 2936)
+
+
+          def _huzhou_page(url):
+              req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "text/html"})
+              with urlopen(req, timeout=8) as res:
+                  raw = res.read(2_000_001)
+              if len(raw) > 2_000_000:
+                  raise ValueError("湖州人大网页过大")
+              return html.fromstring(raw.decode("utf-8-sig"))
+
+
+          def north_pool(day):
+              """Rotate through completed cases by session and page. Retain known public links on outage."""
+              ordinal = day.toordinal() if isinstance(day, date) else date.fromisoformat(str(day)).toordinal()
+              ids = []
+              try:
+                  index = _huzhou_page(_HUZHOU + "index.do")
+                  sessions = index.xpath('//select[@name="sessionId"]/option/@value')
+                  sessions = [s for s in sessions if s.isdecimal()][:6]
+                  if sessions:
+                      session = sessions[ordinal % len(sessions)]
+                      base = _HUZHOU + f"searchlist.do?type=1&module=rdya&sessionId={session}&state=10&pageSize=10&pageNo="
+                      listing = _huzhou_page(base + "1")
+                      page_count = re.search(r"共\s*(\d+)\s*页", listing.text_content())
+                      if page_count:
+                          page = (ordinal // len(sessions)) % max(1, int(page_count[1])) + 1
+                          if page > 1:
+                              listing = _huzhou_page(base + str(page))
+                      for href in listing.xpath('//a[@href]/@href'):
+                          match = re.fullmatch(r'view\.do\?module=rdya&iid=(\d+)', href)
+                          if match:
+                              ids.append(int(match[1]))
+              except (OSError, URLError, ValueError):
+                  pass
+              if ids:
+                  offset = ordinal % len(ids)
+                  ids = ids[offset:] + ids[:offset]
+              offset = ordinal % len(_HUZHOU_SEEDS)
+              ids.extend(_HUZHOU_SEEDS[offset:] + _HUZHOU_SEEDS[:offset])
+              return [_HUZHOU_DETAIL + str(i) for i in dict.fromkeys(ids)]
+
+
+          def _huzhou_text(node):
+              # Preserve paragraphs and hard breaks without inserting spaces inside inline formatting.
+              for el in node.iterdescendants():
+                  if el.tag in ("br", "p", "div", "li", "center", "tr"):
+                      el.tail = "\n" + (el.tail or "")
+              return "\n".join(" ".join(line.split()) for line in node.text_content().splitlines() if line.strip())
+
+
+          def _huzhou_parse(doc, url):
+              fields = {}
+              for label in doc.xpath("//td[b]/following-sibling::td[1]"):
+                  name = "".join(label.getprevious().text_content().split())
+                  if name in ("届次", "编号", "类别", "主办", "领衔人", "详情", "结果"):
+                      fields[name] = _huzhou_text(label)
+              title = doc.xpath("string((//body/table[1]//td)[1])").strip()
+              if re.search(r"议案[》）)]?$", title):
+                  return {}
+              number = fields.get("编号", "")
+              proposal = fields.get("详情", "")
+              response = fields.get("结果", "")
+              agency = fields.get("主办", "")
+              if not (title and fields.get("届次") and agency and number.isdecimal()
+                      and fields.get("类别", "").startswith("人大-建议")
+                      and len(proposal) >= 80 and len(response) >= 100 and "答复" in response):
+                  return {}
+              # Check the actual formal reply in addition to its placement in the portal.
+              normalize = lambda s: re.sub(r"[\s《》〈〉，,。、“”\-]", "", s)
+              title_in_response = normalize(title) in normalize(response)
+              heading_number = re.search(r"第\s*([0-9]+)\s*号.{0,10}?(?:建议|议案)", response[:300], re.S)
+              if heading_number and int(heading_number[1]) != int(number):
+                  return {}
+              if not title_in_response and not (heading_number and fields.get("领衔人") and fields["领衔人"] in response[:500]):
+                  return {}
+              return dict(title=title, region="湖州", case_id=f'{fields["届次"]}第{number}号',
+                          agency=agency, proposer=fields.get("领衔人", ""), proposal_url=url, reply_url=url,
+                          proposal_text=proposal, reply_text=response)
+
+
+          def north_record(url):
+              if not url.startswith(_HUZHOU_DETAIL) or not url[len(_HUZHOU_DETAIL):].isdecimal():
+                  return {}
+              return _huzhou_parse(_huzhou_page(url), url)
+          ZJ_ZJ_PAIR_NORTH_PY
+          cat > zj_pair_south.py <<'ZJ_ZJ_PAIR_SOUTH_PY'
+          """Read matched county congress suggestions and response attachments in Pingyang."""
+          import io
+          import re
+          import subprocess
+          import tempfile
+          import zipfile
+          from pathlib import Path
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import quote, urljoin, urlsplit
+          from urllib.request import Request, urlopen
+
+          from lxml import etree, html
+
+          SOUTH_BASE = "https://jyta.zjpy.gov.cn"
+          SOUTH_CATALOG = SOUTH_BASE + "/py/rd/"
+          SOUTH_WORD = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+
+
+          def south_read(url):
+              request = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+              for attempt in range(2):
+                  try:
+                      with urlopen(request, timeout=12) as response:
+                          content = response.read(8_000_001)
+                      break
+                  except HTTPError as exc:
+                      if attempt or exc.code not in {500, 502, 503, 504}:
+                          raise
+                  except (URLError, TimeoutError, ConnectionError):
+                      if attempt:
+                          raise
+              if len(content) > 8_000_000:
+                  raise ValueError("人大建议附件超过大小限制")
+              return content
+
+
+          def south_page(url):
+              return html.fromstring(south_read(url).decode("utf-8-sig"))
+
+
+          def south_pool(day):
+              front = south_page(SOUTH_CATALOG + "0/1")
+              sessions = sorted(set(front.xpath(
+                  '//select/option[contains(text(),"人民代表大会") and @value!=""]/@value'
+              )), reverse=True)
+              if not sessions:
+                  raise ValueError("平阳人大公开目录未列出会议届次")
+              # Rotate among recent sessions, skipping any session not yet made public.
+              recent = sessions[:5]
+              offset = day.toordinal() % len(recent)
+              for session in recent[offset:] + recent[:offset]:
+                  base = SOUTH_CATALOG + session + "/"
+                  try:
+                      listing = south_page(base + "1")
+                  except (OSError, ValueError):
+                      continue
+                  match = re.search(r"共\s*(\d+)\s*页\s*\(\s*([1-9]\d*)\s*条记录", listing.xpath('string(//div[@class="pg"])'))
+                  if not match:
+                      continue
+                  number = 1 + (day.toordinal() // len(recent)) % int(match[1])
+                  if number != 1:
+                      try:
+                          listing = south_page(base + str(number))
+                      except (OSError, ValueError):
+                          pass  # The first public page still supplies valid candidates.
+                  urls = []
+                  for row in listing.xpath('//tr[td/a[starts-with(@href,"/py/rdview/")]]'):
+                      anchor = row.xpath('.//a[starts-with(@href,"/py/rdview/")]')[0]
+                      if "建议" in anchor.text_content() and row.xpath("string(td[last()])").strip() in {"已办结", "已答复", "已重新答复"}:
+                          urls.append(urljoin(SOUTH_BASE, anchor.get("href")))
+                  if urls:
+                      return urls
+              return []
+
+
+          def south_attachment(cell, case_key, section):
+              links = []
+              for handler in cell.xpath(".//a/@onclick"):
+                  match = re.fullmatch(r"""\s*window\.open\((['"])(/JC_Data/JC_Files/[^\r\n]+?)\1\);?\s*""", handler)
+                  if match:
+                      path = match[2]
+                      if (f"/{case_key}/" in path and section in path
+                              and path.lower().endswith((".doc", ".docx", ".pdf"))):
+                          links.append(SOUTH_BASE + quote(path, safe="/%"))
+              distinct = list(dict.fromkeys(links))
+              if len(distinct) != 1:
+                  raise ValueError("未能唯一确定本案建议或答复文件")
+              return distinct[0]
+
+
+          def south_document(url):
+              data = south_read(url)
+              if data.startswith(b"PK"):
+                  with zipfile.ZipFile(io.BytesIO(data)) as package:
+                      entry = package.getinfo("word/document.xml")
+                      if entry.file_size > 16_000_000:
+                          raise ValueError("Word XML 超过大小限制")
+                      doc = etree.fromstring(package.read(entry), parser=etree.XMLParser(resolve_entities=False, no_network=True))
+                  lines = ["".join(p.xpath(".//w:t/text()", namespaces=SOUTH_WORD))
+                           for p in doc.xpath("//w:body//w:p", namespaces=SOUTH_WORD)]
+                  plain = "\n".join(lines)
+              elif data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")):
+                  with tempfile.TemporaryDirectory() as folder:
+                      path = Path(folder).resolve()
+                      source = path / "original.doc"
+                      source.write_bytes(data)
+                      subprocess.run(["soffice", "-env:UserInstallation=" + (path / "profile").as_uri(),
+                                      "--headless", "--convert-to", "txt:Text (encoded):UTF8",
+                                      "--outdir", str(path), str(source)], capture_output=True, timeout=45, check=True)
+                      plain = source.with_suffix(".txt").read_text(encoding="utf-8-sig")
+              elif data.startswith(b"%PDF-"):
+                  result = subprocess.run(["pdftotext", "-enc", "UTF-8", "-", "-"], input=data,
+                                          capture_output=True, timeout=15, check=True)
+                  plain = result.stdout.decode("utf-8")
+              else:
+                  raise ValueError("未识别为可读取的正式附件")
+              lines = [line.strip() for line in plain.splitlines() if line.strip()]
+              result = "\n".join(lines)
+              if len(re.findall(r"[\u3400-\u9fff]", result)) < 50:
+                  raise ValueError("未能从附件读取完整中文段落")
+              return result
+
+
+          def south_record(url):
+              parsed = urlsplit(url)
+              if (parsed.scheme != "https" or parsed.netloc != urlsplit(SOUTH_BASE).netloc
+                      or not re.fullmatch(r"/py/rdview/[a-zA-Z0-9]+", parsed.path)):
+                  raise ValueError("不属于平阳人大公开详情")
+              page = south_page(url)
+              fields = {th.text_content().strip(): th.getnext() for th in page.xpath('//table[@class="viTb"]//th') if th.getnext() is not None}
+              case_key = parsed.path.rsplit("/", 1)[1]
+              term = fields["届次"].text_content().strip()
+              title = page.xpath("string(//h2)").strip()
+              reply_date = fields["答复时间"].text_content().strip()
+              if "人民代表大会" not in term or "建议" not in title or not re.search(r"20\d\d-\d\d-\d\d", reply_date):
+                  raise ValueError("未能确认人大建议及正式答复日期")
+              proposal = south_attachment(fields["正文"], case_key, "/content/")
+              reply = south_attachment(fields["答复件"], case_key, "/re_")
+              proposal_text, reply_text = south_document(proposal), south_document(reply)
+              number = fields["编号"].text_content().strip()
+              opening = re.sub(r"\s+", "", reply_text)[:600]
+              numbers = re.findall(r"第(\d{1,4})号(?:人大代表|人大|代表)?建议|(?:人大代表|人大|代表)?建议第?(\d{1,4})号", opening)
+              if not number.isdecimal() or any(int(left or right) != int(number) for left, right in numbers):
+                  raise ValueError("答复内所列建议编号与公开登记不符")
+              representative = fields["领衔人"].text_content().strip()
+              names = re.split(r"[、，,；;\s]+", representative + " " + fields["附议人"].text_content().strip())
+              names = [name for name in names if len(name) >= 2]
+              salutation = re.search(r"^\s*([\u3400-\u9fff、，,和及 ]{2,40}?)代表[：:]", reply_text[:650], flags=re.M)
+              if salutation and salutation[1].strip() not in {"各位", "尊敬的", "尊敬的各位", "人大", "各位人大"}:
+                  if names and not any(name in salutation[1] for name in names):
+                      raise ValueError("答复抬头与本案代表不符")
+              normalized_title = re.sub(r"[^\w]", "", title)
+              normalized_proposal = re.sub(r"[^\w]", "", proposal_text)
+              if normalized_title not in normalized_proposal and not any(name in proposal_text for name in names):
+                  raise ValueError("建议附件缺少相符的题名或代表")
+              if not numbers and title not in opening and not any(name in opening for name in names):
+                  raise ValueError("答复没有可核验的代表、案号或建议题名")
+              return {
+                  "title": title, "region": "温州市平阳县", "proposer": representative,
+                  "case_id": term + "第" + number + "号建议",
+                  "agency": fields["主办"].text_content().strip(),
+                  "proposal_url": proposal, "reply_url": reply, "source_url": url, "reply_date": reply_date,
+                  "proposal_text": proposal_text, "reply_text": reply_text,
+              }
+          ZJ_ZJ_PAIR_SOUTH_PY
+
+      - name: 载入经核验的历史案例索引
+        run: |
+          mkdir -p "$RUNNER_TEMP/zj-renda-work"
+          cd "$RUNNER_TEMP/zj-renda-work"
+          cat > checked_archives.json <<'ZJ_CHECKED_ARCHIVES_JSON'
+          [
+            {
+              "title": "关于高质量推进宁波杨梅特色产业发展的建议",
+              "case_id": "宁波市十六届人大六次会议第3号建议",
+              "agency": "宁波市农业农村局",
+              "region": "宁波市",
+              "proposal_url": "https://jyta.ningbo.gov.cn/uploadFile/unit0001/module02010000/2026/0111/CD4BDF67-0138-9F9A-FE3A-8CD67142D5CC.pdf",
+              "reply_url": "https://jyta.ningbo.gov.cn/uploadFile/unit0001/module02010000/2026/0615/134C68F1-24FB-BC61-6DF6-8A5C8296F502.pdf",
+              "detail_url": "https://jyta.ningbo.gov.cn/web/noindex/Noindex_detailsLoadRd.action?mainDocId=3D0474B5-0E44-1750-CBB7-443FD38EDBA7"
+            },
+            {
+              "title": "关于简化宁波市既成道路路名报批手续的建议",
+              "case_id": "宁波市十六届人大五次会议第26号建议",
+              "agency": "宁波市民政局",
+              "region": "宁波市",
+              "proposal_url": "https://jyta.ningbo.gov.cn/uploadFile/unit0001/module02010000/2025/0107/4F495A8A-E2A3-BF7F-1EAC-6040EEA2041E.pdf",
+              "reply_url": "https://jyta.ningbo.gov.cn/uploadFile/unit0001/module02010000/2025/0523/545810C3-9933-89C2-6763-025ADA3F3F4F.pdf",
+              "detail_url": "https://jyta.ningbo.gov.cn/web/noindex/Noindex_detailsLoadRd.action?mainDocId=3199E282-5B0D-12CD-A11B-FBE2D15D97A3"
+            },
+            {
+              "title": "关于双减背景下合理减轻教师负担的建议",
+              "case_id": "宁波市十六届人大一次会议第9号建议",
+              "agency": "宁波市教育局",
+              "region": "宁波市",
+              "proposal_url": "https://jyta.ningbo.gov.cn/uploadFile/unit0001/module02010000/2022/0410/39CB803B-E877-6602-1C7F-F7340CB8F60A.pdf",
+              "reply_url": "https://jyta.ningbo.gov.cn/uploadFile/unit0001/module02010000/2022/0804/97413891-242B-BC0C-8EF3-CC0E846EDED6.pdf",
+              "detail_url": "https://jyta.ningbo.gov.cn/web/noindex/Noindex_detailsLoadRd.action?mainDocId=E39721C0-189C-7131-A9EF-BB97CDA54C82"
+            },
+            {
+              "title": "关于加强宁波市农业设备政策性保险的建议",
+              "case_id": "宁波市十六届人大三次会议第5号建议",
+              "agency": "宁波市农业农村局",
+              "region": "宁波市",
+              "proposal_url": "https://jyta.ningbo.gov.cn/uploadFile/unit0001/module02010000/2023/0105/74A259C9-0626-AF34-D90F-D1E0035DF094.pdf",
+              "reply_url": "https://jyta.ningbo.gov.cn/uploadFile/unit0001/module02010000/2023/0704/564FB510-1BB0-D27B-0CD8-C595F67CB1D6.pdf",
+              "detail_url": "https://jyta.ningbo.gov.cn/web/noindex/Noindex_detailsLoadRd.action?mainDocId=49D73E6A-7A5F-875D-D350-B91EA2B1FE61"
+            },
+            {
+              "title": "关于在宁波南高教园区打造“科创智谷”，助力乡村振兴促进共同富裕的建议",
+              "case_id": "宁波市十六届人大三次会议第1号建议",
+              "agency": "宁波市科技局",
+              "region": "宁波市",
+              "proposal_url": "https://jyta.ningbo.gov.cn/uploadFile/unit0001/module02010000/2023/0105/B474773E-007C-2933-4CF7-66A1E8F9DE27.pdf",
+              "reply_url": "https://jyta.ningbo.gov.cn/uploadFile/unit0001/module02010000/2023/0614/93C4A76F-45DB-685C-FC2B-393E5B8189BC.pdf",
+              "detail_url": "https://jyta.ningbo.gov.cn/web/noindex/Noindex_detailsLoadRd.action?mainDocId=03E318AE-D58A-38D5-5148-BC02649BF508"
+            },
+            {
+              "title": "关于加大我市工业固废处置安全监管力度的建议",
+              "case_id": "九届人大一次第003号",
+              "agency": "市生态环境局（市委生态文明办）",
+              "region": "湖州",
+              "proposal_url": "https://szrd.huzhou.gov.cn/yajy/front/rdyaview.do?iid=2714",
+              "reply_url": "https://szrd.huzhou.gov.cn/yajy/front/rdyaview.do?iid=2714",
+              "detail_url": "https://szrd.huzhou.gov.cn/yajy/front/rdyaview.do?iid=2714"
+            },
+            {
+              "title": "关于提升企业创新能力，落实“揭榜挂帅”等机制，支持领军企业牵头组建创新联合体的建议",
+              "case_id": "九届人大一次第001号",
+              "agency": "市科技局",
+              "region": "湖州",
+              "proposal_url": "https://szrd.huzhou.gov.cn/yajy/front/rdyaview.do?iid=2936",
+              "reply_url": "https://szrd.huzhou.gov.cn/yajy/front/rdyaview.do?iid=2936",
+              "detail_url": "https://szrd.huzhou.gov.cn/yajy/front/rdyaview.do?iid=2936"
+            },
+            {
+              "title": "关于进一步深化点状供地 改革助力乡村旅游发展的建议",
+              "case_id": "九届人大三次第002号",
+              "agency": "市自然资源和规划局（市林业局）",
+              "region": "湖州",
+              "proposal_url": "https://szrd.huzhou.gov.cn/yajy/front/rdyaview.do?iid=4541",
+              "reply_url": "https://szrd.huzhou.gov.cn/yajy/front/rdyaview.do?iid=4541",
+              "detail_url": "https://szrd.huzhou.gov.cn/yajy/front/rdyaview.do?iid=4541"
+            },
+            {
+              "title": "关于调整湖州市中心城区工业高架源布局的建议",
+              "case_id": "九届人大四次第001号",
+              "agency": "市发展改革委",
+              "region": "湖州",
+              "proposal_url": "https://szrd.huzhou.gov.cn/yajy/front/rdyaview.do?iid=5059",
+              "reply_url": "https://szrd.huzhou.gov.cn/yajy/front/rdyaview.do?iid=5059",
+              "detail_url": "https://szrd.huzhou.gov.cn/yajy/front/rdyaview.do?iid=5059"
+            },
+            {
+              "title": "关于提升新型研发机构支撑产业高质量发展能力的建议",
+              "case_id": "九届人大四次第002号",
+              "agency": "市科技局",
+              "region": "湖州",
+              "proposal_url": "https://szrd.huzhou.gov.cn/yajy/front/rdyaview.do?iid=5087",
+              "reply_url": "https://szrd.huzhou.gov.cn/yajy/front/rdyaview.do?iid=5087",
+              "detail_url": "https://szrd.huzhou.gov.cn/yajy/front/rdyaview.do?iid=5087"
+            },
+            {
+              "title": "关于进一步支持高技能人才成长的建议",
+              "case_id": "平阳县第十七届人民代表大会第四次会议第01号建议",
+              "agency": "县人力资源和社会保障局",
+              "region": "温州·平阳",
+              "proposal_url": "https://jyta.zjpy.gov.cn/JC_Data/JC_Files/6/z0m90niio6/content/%E5%85%B3%E4%BA%8E%E8%BF%9B%E4%B8%80%E6%AD%A5%E5%8A%A0%E5%BC%BA%E9%AB%98%E6%8A%80%E8%83%BD%E4%BA%BA%E6%89%8D%E9%98%9F%E4%BC%8D%E5%BB%BA%E8%AE%BE%E7%9A%84%E5%BB%BA%E8%AE%AE%28%E8%83%A1%E8%8C%9C%E8%8C%9C%29.docx",
+              "reply_url": "https://jyta.zjpy.gov.cn/JC_Data/JC_Files/6/z0m90niio6/re_z0m97tqfyc/%E5%B9%B3%E4%BA%BA%E7%A4%BE%E5%87%BD%E3%80%942025%E3%80%957%E5%8F%B7%E5%85%B3%E4%BA%8E2025%E5%B9%B4%E5%8E%BF%E4%BA%BA%E5%A4%A7%E7%AC%AC01%E5%8F%B7%E5%BB%BA%E8%AE%AE%E7%9A%84%E7%AD%94%E5%A4%8D%E5%87%BD.doc",
+              "detail_url": "https://jyta.zjpy.gov.cn/py/rdview/z0m90niio6"
+            },
+            {
+              "title": "关于帮扶孤独症儿童康复机构发展的建议",
+              "case_id": "平阳县第十七届人民代表大会第四次会议第02号建议",
+              "agency": "县残疾人联合会",
+              "region": "温州·平阳",
+              "proposal_url": "https://jyta.zjpy.gov.cn/JC_Data/JC_Files/5/z0madn5ig5/content/%E5%BA%B7%E5%A4%8D%E6%9C%BA%E6%9E%84%E5%8F%91%E5%B1%95%E7%9A%84%E5%BB%BA%E8%AE%AE%281%29.docx",
+              "reply_url": "https://jyta.zjpy.gov.cn/JC_Data/JC_Files/5/z0madn5ig5/re_z0maxllgfz/%E5%B9%B3%E6%AE%8B%E8%81%94%E5%87%BD%E3%80%942025%E3%80%953%E5%8F%B7%E5%85%B3%E4%BA%8E%E5%8E%BF%E5%8D%81%E4%B8%83%E5%B1%8A%E4%BA%BA%E5%A4%A7%E5%9B%9B%E6%AC%A1%E4%BC%9A%E8%AE%AE%E7%AC%AC02%E5%8F%B7%E5%BB%BA%E8%AE%AE%E7%9A%84%E7%AD%94%E5%A4%8D%E5%87%BD%EF%BC%88%E7%BA%A2%E5%A4%B4%EF%BC%89.doc",
+              "detail_url": "https://jyta.zjpy.gov.cn/py/rdview/z0madn5ig5"
+            },
+            {
+              "title": "关于家禽统一屠宰管理的建议",
+              "case_id": "平阳县第十七届人民代表大会第三次会议第07号建议",
+              "agency": "县农业农村局",
+              "region": "温州·平阳",
+              "proposal_url": "https://jyta.zjpy.gov.cn/JC_Data/JC_Files/u/z0lsd1y8hu/content/71%E5%85%B3%E4%BA%8E%E5%AE%B6%E7%A6%BD%E7%BB%9F%E4%B8%80%E5%B1%A0%E5%AE%B0%E7%AE%A1%E7%90%86%E7%9A%84%E5%BB%BA%E8%AE%AE.docx",
+              "reply_url": "https://jyta.zjpy.gov.cn/JC_Data/JC_Files/u/z0lsd1y8hu/re_z0lt4m2rxj/%E5%B9%B3%E9%98%B3%E5%8E%BF%E5%86%9C%E4%B8%9A%E5%86%9C%E6%9D%91%E5%B1%80%E5%85%B3%E4%BA%8E%E5%AF%B9%E5%8E%BF%E5%8D%81%E4%B8%83%E5%B1%8A%E4%BA%BA%E5%A4%A7%E4%B8%89%E6%AC%A1%E4%BC%9A%E8%AE%AE%E7%AC%AC7%E5%8F%B7%E5%BB%BA%E8%AE%AE%E7%9A%84%E7%AD%94%E5%A4%8D%E5%87%BD.doc",
+              "detail_url": "https://jyta.zjpy.gov.cn/py/rdview/z0lsd1y8hu"
+            },
+            {
+              "title": "关于加快推进水头、腾蛟宠物用品产业协同发展的建议",
+              "case_id": "平阳县第十七届人民代表大会第二次会议第009号建议",
+              "agency": "县经济与信息化局",
+              "region": "温州·平阳",
+              "proposal_url": "https://jyta.zjpy.gov.cn/JC_Data/JC_Files/u/z0le6g5y0u/content/18%E5%85%B3%E4%BA%8E%E5%8A%A0%E5%BF%AB%E6%8E%A8%E8%BF%9B%E6%B0%B4%E5%A4%B4%E3%80%81%E8%85%BE%E8%9B%9F%E5%AE%A0%E7%89%A9%E7%94%A8%E5%93%81%E4%BA%A7%E4%B8%9A%E5%8D%8F%E5%90%8C%E5%8F%91%E5%B1%95%E7%9A%84%E5%BB%BA%E8%AE%AE.doc",
+              "reply_url": "https://jyta.zjpy.gov.cn/JC_Data/JC_Files/u/z0le6g5y0u/re_z0lfi14ei1/%E5%85%B3%E4%BA%8E%E5%8E%BF%E5%8D%81%E4%B8%83%E5%B1%8A%E4%BA%BA%E5%A4%A7%E4%BA%8C%E6%AC%A1%E4%BC%9A%E8%AE%AE%E7%AC%AC9%E5%8F%B7%E5%BB%BA%E8%AE%AE%E7%9A%84%E7%AD%94%E5%A4%8D%E5%87%BD.doc",
+              "detail_url": "https://jyta.zjpy.gov.cn/py/rdview/z0le6g5y0u"
+            },
+            {
+              "title": "关于修建南宋文物“沙塘陡门”的建议",
+              "case_id": "平阳县第十七届人民代表大会第二次会议第016号建议",
+              "agency": "县文化和广电旅游体育局",
+              "region": "温州·平阳",
+              "proposal_url": "https://jyta.zjpy.gov.cn/JC_Data/JC_Files/2/z0ldxxbc72/content/%E9%92%9F%E6%96%B9%E4%BC%9F--%E5%85%B3%E4%BA%8E%E4%BF%AE%E5%BB%BA%E5%8D%97%E5%AE%8B%E6%96%87%E7%89%A9%E2%80%9D%E6%B2%99%E5%A1%98%E9%99%A1%E9%97%A8%E2%80%9C%E7%9A%84%E5%BB%BA%E8%AE%AE%282%29.doc",
+              "reply_url": "https://jyta.zjpy.gov.cn/JC_Data/JC_Files/2/z0ldxxbc72/re_z0lec8rhgx/%E5%B9%B3%E6%96%87%E5%87%BD%E3%80%942023%E3%80%9585%E5%8F%B7%E5%85%B3%E4%BA%8E%E5%8E%BF%E5%8D%81%E4%B8%83%E5%B1%8A%E4%BA%BA%E5%A4%A7%E4%BA%8C%E6%AC%A1%E4%BC%9A%E8%AE%AE%E7%AC%AC016%E5%8F%B7%E5%BB%BA%E8%AE%AE%E7%9A%84%E7%AD%94%E5%A4%8D%E5%87%BD.docx",
+              "detail_url": "https://jyta.zjpy.gov.cn/py/rdview/z0ldxxbc72"
+            },
+            {
+              "title": "关于加大少数民族文化人才培育和扶持的建议",
+              "case_id": "平阳县第十七届人民代表大会第三次会议第01号建议",
+              "agency": "县民宗局",
+              "region": "温州·平阳",
+              "proposal_url": "https://jyta.zjpy.gov.cn/JC_Data/JC_Files/s/z0lsa7ucps/content/%E5%8A%A0%E5%A4%A7%E5%B0%91%E6%95%B0%E6%B0%91%E6%97%8F%E6%96%87%E5%8C%96%E4%BA%BA%E6%89%8D%E5%9F%B9%E8%82%B2%E5%92%8C%E6%89%B6%E6%8C%81.docx",
+              "reply_url": "https://jyta.zjpy.gov.cn/JC_Data/JC_Files/s/z0lsa7ucps/re_z0lt4lenqk/%E5%B9%B3%E6%B0%91%E5%AE%97%E5%87%BD%E3%80%942024%E3%80%9512%E5%8F%B7%E5%85%B3%E4%BA%8E%E5%8E%BF%E5%8D%81%E4%B8%83%E5%B1%8A%E4%BA%BA%E5%A4%A7%E4%B8%89%E6%AC%A1%E4%BC%9A%E8%AE%AE%E7%AC%AC1%E5%8F%B7%E5%BB%BA%E8%AE%AE%E7%9A%84%E7%AD%94%E5%A4%8D%E5%87%BD.doc",
+              "detail_url": "https://jyta.zjpy.gov.cn/py/rdview/z0lsa7ucps"
+            },
+            {
+              "title": "关于新农合缴费加剧，呼吁政府优化政策减轻农民负担的建议",
+              "case_id": "平阳县第十七届人民代表大会第三次会议第03号建议",
+              "agency": "县医疗保障局",
+              "region": "温州·平阳",
+              "proposal_url": "https://jyta.zjpy.gov.cn/JC_Data/JC_Files/a/z0lsd2fqla/content/75%E5%85%B3%E4%BA%8E%E6%96%B0%E5%86%9C%E5%90%88%E7%BC%B4%E8%B4%B9%E5%8A%A0%E5%89%A7%EF%BC%8C%E5%91%BC%E5%90%81%E6%94%BF%E5%BA%9C%E4%BC%98%E5%8C%96%E6%94%BF%E7%AD%96%E5%87%8F%E8%BD%BB%E5%86%9C%E6%B0%91%E8%B4%9F%E6%8B%85%E7%9A%84%E5%BB%BA%E8%AE%AE.docx",
+              "reply_url": "https://jyta.zjpy.gov.cn/JC_Data/JC_Files/a/z0lsd2fqla/re_z0lt4lhfmk/%E5%B9%B3%E5%8C%BB%E4%BF%9D%E5%87%BD%E3%80%942024%E3%80%952%E5%8F%B7%E5%85%B3%E4%BA%8E%E5%8E%BF%E5%8D%81%E4%B8%83%E5%B1%8A%E4%BA%BA%E5%A4%A7%E4%B8%89%E6%AC%A1%E4%BC%9A%E8%AE%AE%E9%97%AD%E4%BC%9A%E6%9C%9F%E9%97%B4%E7%AC%AC03%E5%8F%B7%E5%BB%BA%E8%AE%AE%E7%9A%84%E7%AD%94%E5%A4%8D%E5%87%BD.docx",
+              "detail_url": "https://jyta.zjpy.gov.cn/py/rdview/z0lsd2fqla"
+            }
+          ]
+          ZJ_CHECKED_ARCHIVES_JSON
+
+      - name: 把每日一组代表建议及办理答复加入早报
+        run: |
+          mkdir -p "$RUNNER_TEMP/zj-renda-work"
+          cd "$RUNNER_TEMP/zj-renda-work"
+          cat > pair_daily.py <<'ZJ_PAIR_DAILY_PY'
+          """Select one verified representative suggestion and its handling reply for this issue."""
+          import hashlib
+          import html
+          import json
+          import logging
+          import os
+          import random
+          import re
+          import signal
+          import time
+          from datetime import date
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          from zj_pair_hangzhou import hangzhou_pool, hangzhou_record
+          from zj_pair_ningbo import ningbo_pool, ningbo_record
+          from zj_pair_north import north_pool, north_record
+          from zj_pair_south import south_pool, south_record
+
+          SOURCES = [
+              ("湖州", north_pool, north_record),
+              ("杭州", hangzhou_pool, hangzhou_record),
+              ("宁波", ningbo_pool, ningbo_record),
+              ("温州", south_pool, south_record),
+          ]
+          # Both documents were checked together on each of these official case pages.
+          ARCHIVE = [
+              {
+                  "title": "关于进一步深化点状供地改革助力乡村旅游发展的建议",
+                  "region": "湖州市", "agency": "湖州市自然资源和规划局", "case_id": "九届人大三次会议第002号",
+                  "proposal_url": "https://szrd.huzhou.gov.cn/yajy/front/rdyaview.do?iid=4541",
+              },
+              {
+                  "title": "关于针对区法院法官队伍建立心理疏导机制的建议",
+                  "region": "杭州市拱墅区", "agency": "拱墅区人民法院", "case_id": "2018年1月20日公开",
+                  "proposal_url": "https://www.gongshu.gov.cn/art/2018/1/20/art_1452188_15278825.html",
+              },
+          ]
+          for entry in ARCHIVE:
+              entry["reply_url"] = entry["detail_url"] = entry["proposal_url"]
+
+          archive_file = Path(__file__).with_name("checked_archives.json")
+          if archive_file.is_file():
+              known = {row["detail_url"] for row in ARCHIVE}
+              for row in json.loads(archive_file.read_text(encoding="utf-8")):
+                  if row["detail_url"] not in known:
+                      ARCHIVE.append(row)
+                      known.add(row["detail_url"])
+
+          def fingerprint(value):
+              return hashlib.sha256(value.encode("utf-8")).hexdigest()[:24]
+
+          def case_keys(item):
+              # Match the portal record and its attached original as well as the regional title.
+              urls = (item.get("detail_url", ""), item.get("proposal_url", ""))
+              title = re.sub(r"[\W_]+", "", item["region"] + item["title"])
+              return [fingerprint(value) for value in (*urls, title) if value]
+
+          def government_link(value):
+              host = urlsplit(value).hostname or ""
+              return urlsplit(value).scheme in ("http", "https") and (host.endswith(".gov.cn"))
+
+          def validated(item, detail):
+              if not isinstance(item, dict):
+                  return None
+              fields = ("title", "region", "agency", "proposal_url", "reply_url", "proposal_text", "reply_text")
+              if any(not isinstance(item.get(k), str) or not item[k].strip() for k in fields):
+                  return None
+              if not all(government_link(item[k]) for k in ("proposal_url", "reply_url")) or not government_link(detail):
+                  return None
+              if any(len(re.findall(r"[\u3400-\u9fff]", item[k])) < 36 for k in ("proposal_text", "reply_text")):
+                  return None
+              if item["proposal_text"].strip() == item["reply_text"].strip():
+                  return None
+              return {**item, "detail_url": detail}
+
+          class SourceTimeout(TimeoutError):
+              pass
+
+          def timeout_signal(_signum, _frame):
+              raise SourceTimeout("本来源超过本次等待时限")
+
+          def limited(call, arg, seconds):
+              signal.setitimer(signal.ITIMER_REAL, max(0.01, seconds))
+              try:
+                  return call(arg)
+              finally:
+                  signal.setitimer(signal.ITIMER_REAL, 0)
+
+          def acquire(source, day, used, deadline):
+              name, pool, record = source
+              try:
+                  candidates = list(dict.fromkeys(limited(pool, day, min(24, deadline-time.monotonic()))))
+              except Exception as exc:
+                  logging.warning("%s目录暂不可用 (%s)", name, type(exc).__name__)
+                  candidates = []
+              checked = [row["detail_url"] for row in ARCHIVE if name in row["region"]]
+              rng = random.Random(f"{day}-{name}")
+              rng.shuffle(candidates)
+              rng.shuffle(checked)
+              ordered = dict.fromkeys(candidates[:4] + checked[:2] + candidates[4:] + checked[2:])
+              remaining_urls = [url for url in ordered if isinstance(url, str) and fingerprint(url) not in used]
+              for url in remaining_urls[:6]:
+                  remaining = deadline - time.monotonic()
+                  if remaining < 2:
+                      break
+                  try:
+                      item = validated(limited(record, url, min(22, remaining)), url)
+                      if item and used.isdisjoint(case_keys(item)):
+                          return item
+                  except Exception as exc:
+                      logging.info("%s跳过一件暂无法完整读取的案例 (%s)", name, type(exc).__name__)
+              return None
+
+          def empty_state():
+              return {"issues": {}, "used": [], "reserve": []}
+
+          def load_state(path):
+              try:
+                  state = json.loads(path.read_text(encoding="utf-8"))
+                  if not (isinstance(state["issues"], dict) and isinstance(state["used"], list) and isinstance(state["reserve"], list)):
+                      raise ValueError("状态格式无效")
+                  return state
+              except (OSError, KeyError, ValueError, TypeError):
+                  return empty_state()
+
+          def choose(day, state):
+              today = day.isoformat()
+              if today in state["issues"]:
+                  return state["issues"][today]
+              used = set(k for keys in state["used"] for k in keys)
+              reserve = [r for r in state["reserve"] if used.isdisjoint(case_keys(r["item"]))]
+              start = day.toordinal() % len(SOURCES)
+              sources = SOURCES[start:] + SOURCES[:start]
+              deadline = time.monotonic() + 165
+              selection = None
+              for src in sources:
+                  label = src[0]
+                  stocked = next((r for r in reserve if r["source"] == label), None)
+                  if stocked:
+                      selection = stocked
+                      break
+                  if time.monotonic() < deadline:
+                      item = acquire(src, day, used, min(deadline, time.monotonic()+43))
+                      if item:
+                          selection = {"source": label, "item": item}
+                          break
+
+              if not selection:
+                  stocked = next(iter(reserve), None)
+                  if stocked:
+                      selection = stocked
+                  else:
+                      archives = ARCHIVE[day.toordinal() % len(ARCHIVE):] + ARCHIVE[:day.toordinal() % len(ARCHIVE)]
+                      previous = list(state["issues"].values())
+                      # During a prolonged outage, cycle through verified full texts by their last use.
+                      last_read = {}
+                      for i, row in enumerate(previous):
+                          last_read[case_keys(row["item"])[0]] = i
+                      full = [r for r in previous if r["item"].get("proposal_text") and r["item"].get("reply_text")]
+                      if full:
+                          least_recent = min(full, key=lambda r: last_read[case_keys(r["item"])[0]])
+                          selection = {**least_recent, "review": True}
+                      else:
+                          unread = next((item for item in archives if used.isdisjoint(case_keys(item))), None)
+                          selection = {"source": "官方档案", "item": unread or archives[0], "review": unread is None}
+
+
+              new_keys = case_keys(selection["item"])
+              used.update(new_keys)
+              reserve = [r for r in reserve if used.isdisjoint(case_keys(r["item"]))]
+              # Keep a verified case ready for a later issue, including during a source outage.
+              if len(reserve) < 3 and time.monotonic() < deadline - 12:
+                  used.update(k for r in reserve for k in case_keys(r["item"]))
+                  for src in sources[1:] + sources[:1]:
+                      if src[0] == selection["source"] or any(r["source"] == src[0] for r in reserve):
+                          continue
+                      item = acquire(src, day, used, min(deadline, time.monotonic()+28))
+                      if item:
+                          reserve.append({"source": src[0], "item": item})
+                      break
+
+              state["reserve"] = reserve
+              state["used"] = (state["used"] + [new_keys])[-2000:]
+              state["issues"][today] = selection
+              while len(state["issues"]) > 31:
+                  del state["issues"][next(iter(state["issues"]))]
+              return selection
+
+          def section(selection):
+              esc = html.escape
+              item = selection["item"]
+              official = item.get("detail_url", item["proposal_url"])
+              parts = ["<section><h2>人大代表建议与部门答复 · 每日一案</h2>",
+                       "<p>本栏选读浙江已公开案例，日期以原件为准。" +
+                       ("本期为往期复习。" if selection.get("review") else "") + "</p>",
+                       "<h3>" + esc(item["title"]) + "</h3>"]
+              meta = [item["region"], item.get("case_id", "")]
+              if item.get("proposer"):
+                  meta.append("代表 " + item["proposer"])
+              meta.append("承办单位 " + item["agency"])
+              if item.get("published"):
+                  meta.append("公开日期 " + item["published"])
+              if item.get("reply_date"):
+                  meta.append("答复日期 " + item["reply_date"])
+              parts.append("<p>" + " · ".join(esc(str(v)) for v in meta if v) + "</p>")
+              def link(url, label):
+                  return '<a href="' + esc(url, quote=True) + '">' + label + '</a>'
+              parts.append("<p>" + link(official, "官方案件页") + "　" +
+                           link(item["proposal_url"], "建议原件") + "　" + link(item["reply_url"], "办理答复原件") + "</p>")
+              if item.get("proposal_text") and item.get("reply_text"):
+                  for heading, field in (("代表建议原文", "proposal_text"), ("承办单位办理答复", "reply_text")):
+                      parts.append("<h4>" + heading + "</h4>")
+                      parts.extend("<p>" + esc(line.strip()) + "</p>" for line in item[field].splitlines() if line.strip())
+              else:
+                  parts.append("<p>本次未能载入两份正文，可在上述已核对的官方案件页阅读建议及答复。</p>")
+              return "\n".join(parts + ["</section>"])
+
+          def main():
+              signal.signal(signal.SIGALRM, timeout_signal)
+              day = date.fromisoformat(os.environ["DIGEST_DATE"])
+              temp = Path(os.environ["RUNNER_TEMP"])
+              path = temp / "zj-renda-history" / "history.json"
+              state = load_state(path)
+              selection = choose(day, state)
+              target = temp / "zhejiang-government.html"
+              report = target.read_text(encoding="utf-8")
+              intro_end = report.index("</p>", report.index("</h1>")) + len("</p>")
+              new_report = report[:intro_end] + "\n" + section(selection) + "\n" + report[intro_end:]
+              draft = target.with_suffix(".tmp")
+              draft.write_text(new_report, encoding="utf-8")
+              draft.replace(target)
+              path.parent.mkdir(exist_ok=True)
+              temp_state = path.with_suffix(".tmp")
+              temp_state.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+              temp_state.replace(path)
+              print("本期人大案例：" + selection["item"]["region"] + " · " + selection["item"]["title"])
+
+          if __name__ == "__main__":
+              main()
+          ZJ_PAIR_DAILY_PY
+          python pair_daily.py
+
+      - name: 定时任务到北京时间七点再发信
+        if: github.event_name == 'schedule'
+        env:
+          RELEASE_AT: ${{ needs.issue.outputs.release_at }}
+        run: |
+          python3 - <<'RELEASE_PY'
+          import os
+          import time
+
+          wait_seconds = max(0, int(os.environ["RELEASE_AT"]) - time.time())
+          if wait_seconds:
+              print(f"材料已备好，等待 {wait_seconds:.0f} 秒到北京时间 07:00。", flush=True)
+              time.sleep(wait_seconds)
+          RELEASE_PY
+
+      - name: 发送早报 · ${{ needs.issue.outputs.day }}
         uses: dawidd6/action-send-mail@v4
         with:
           server_address: smtp.qq.com
@@ -482,3 +1548,24 @@ jobs:
           from: 浙江政务早报
           subject: 【浙江政务早报】${{ env.DIGEST_DATE }} 领导讲话、新闻发布会与地方要闻
           html_body: file://${{ runner.temp }}/zhejiang-government.html
+
+      - name: 写入本期发送回执
+        env:
+          ISSUE_DATE: ${{ needs.issue.outputs.day }}
+        run: echo "$ISSUE_DATE" > "$RUNNER_TEMP/daily-mail-receipt.txt"
+
+      - name: 保存成功发信回执
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.issue.outputs.marker }}
+          path: ${{ runner.temp }}/daily-mail-receipt.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 记录这封已发送早报的案例
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/zj-renda-history
+          key: zj-renda-history-v1-${{ github.run_id }}-${{ github.run_attempt }}

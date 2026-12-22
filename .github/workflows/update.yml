@@ -3,10 +3,168 @@ name: Update today xin wen lian bo
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 23 * * *'  # UTC 23:00 对应北京时间次日 07:00
+    - cron: '47 22 * * *'  # 北京时间 06:47 预先准备
+    - cron: '17,47 23 * * *'  # 北京时间 07:17 和 07:47 检查漏发
+
+concurrency:
+  group: news-and-commentary-mail
+  cancel-in-progress: false
 
 jobs:
+  issue:
+    name: 核对本期投递记录
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      actions: read
+    outputs:
+      send: ${{ steps.check.outputs.send }}
+      day: ${{ steps.check.outputs.day }}
+      release_at: ${{ steps.check.outputs.release_at }}
+      marker: ${{ steps.check.outputs.marker }}
+    steps:
+      - name: 按北京时间和栏目核对已发送记录
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAIL_KIND: news
+          MAIL_WORKFLOW: update.yml
+        run: |
+          python3 - <<'MAIL_GUARD_PY'
+          """Identify the issue and check for a successful delivery before sending."""
+          import json
+          import os
+          import re
+          import time
+          from datetime import date, datetime, time as wall_time, timedelta, timezone
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import quote, urlencode
+          from urllib.request import Request, urlopen
+          from zoneinfo import ZoneInfo
+
+          BEIJING = ZoneInfo("Asia/Shanghai")
+          FILES = {"news": "update.yml", "zhejiang": "zhejiang-government.yml"}
+          LEGACY_SEND = {"news": "Send email with news", "zhejiang": "发送浙江政务早报"}
+
+          def instant(value):
+              return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+          class GitHub:
+              def __init__(self, env):
+                  self.base = env["GITHUB_API_URL"].rstrip("/") + "/repos/" + env["GITHUB_REPOSITORY"] + "/"
+                  self.token = env["GH_TOKEN"]
+
+              def get(self, path, params=None, log=False):
+                  url = self.base + path + ("?" + urlencode(params) if params else "")
+                  req = Request(url, headers={"User-Agent": "daily-digest-receipt", "Accept": "application/vnd.github+json",
+                                              "X-GitHub-Api-Version": "2022-11-28"})
+                  # GitHub redirects job logs to temporary signed storage. Never forward the token.
+                  req.add_unredirected_header("Authorization", "Bearer " + self.token)
+                  for attempt in range(3):
+                      delay = 2 ** attempt
+                      try:
+                          with urlopen(req, timeout=15) as response:
+                              if log:
+                                  return response.read(3_000_000).decode("utf-8-sig", errors="replace")
+                              return json.load(response)
+                      except HTTPError as exc:
+                          transient = exc.code in (408, 425, 429, 500, 502, 503, 504)
+                          if exc.code == 403 and (exc.headers.get("Retry-After") or exc.headers.get("X-RateLimit-Remaining") == "0"):
+                              transient = True
+                          if log and exc.code in (403, 404, 410) and not transient:
+                              return ""  # Old manual inputs may be unrecoverable without the job log.
+                          if not transient or attempt == 2:
+                              raise RuntimeError("GitHub 运行记录读取失败，HTTP " + str(exc.code)) from None
+                          retry = exc.headers.get("Retry-After", "")
+                          if retry.isdecimal():
+                              delay = max(delay, min(int(retry), 20))
+                      except (OSError, URLError, ValueError):
+                          if attempt == 2:
+                              raise RuntimeError("GitHub 运行记录暂时无法读取") from None
+                      time.sleep(delay)
+
+              def rows(self, path, field, params=None):
+                  page = 1
+                  while True:
+                      data = self.get(path, {**(params or {}), "per_page": 100, "page": page})[field]
+                      yield from data
+                      if len(data) < 100:
+                          return
+                      page += 1
+
+          def legacy_date(api, kind, run, job):
+              if kind == "news":
+                  date_step = next((s for s in job["steps"] if s["name"] == "确定前一天的节目日期" and s["conclusion"] == "success"), None)
+                  if date_step and date_step.get("started_at") and date_step.get("completed_at"):
+                      start, end = (instant(date_step[x]).astimezone(BEIJING).date() for x in ("started_at", "completed_at"))
+                      if start == end:
+                          return start - timedelta(days=1)
+              # Old Zhejiang workflow_dispatch takes an optional issue date. Do not infer it from the timestamp.
+              raw = api.get("actions/jobs/" + str(job["id"]) + "/logs", log=True)
+              if kind == "news":
+                  values = set(re.findall(r"(?m)(?:^|\s)NEWS_DATE:\s*(\d{8})\s*$", raw))
+                  return datetime.strptime(values.pop(), "%Y%m%d").date() if len(values) == 1 else None
+              values = set(re.findall(r"(?m)(?:^|\s)DIGEST_DATE:\s*(\d{4}-\d{2}-\d{2})\s*$", raw))
+              values.update(re.findall(r"(\d{4}-\d{2}-\d{2}):\s*\d+ 个栏目，\d+ 个候选，\d+ 条入选", raw))
+              return date.fromisoformat(values.pop()) if len(values) == 1 else None
+
+          def already_sent(api, kind, day, marker, current, now):
+              for artifact in api.rows("actions/artifacts", "artifacts", {"name": marker}):
+                  run = artifact.get("workflow_run") or {}
+                  same_repo = run.get("repository_id") == run.get("head_repository_id")
+                  if artifact["name"] == marker and not artifact["expired"] and same_repo and run.get("head_branch") == current["head_branch"]:
+                      return True
+              path = "actions/workflows/" + quote(FILES[kind]) + "/runs"
+              since = (now - timedelta(days=2)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+              recent = api.rows(path, "workflow_runs", {"branch": current["head_branch"], "created": ">=" + since})
+              # A rerun can retain an old creation date; also inspect all earlier attempts of this run.
+              runs = {r["id"]: r for r in recent if r["event"] in ("schedule", "workflow_dispatch")}
+              if int(current.get("run_attempt", 1)) > 1:
+                  runs[current["id"]] = current
+              else:
+                  runs.pop(current["id"], None)
+              exact_step = "发送早报 · " + day.isoformat()
+              for run in runs.values():
+                  for job in api.rows("actions/runs/" + str(run["id"]) + "/jobs", "jobs", {"filter": "all"}):
+                      passed = {s["name"] for s in job.get("steps", []) if s.get("conclusion") == "success"}
+                      if exact_step in passed:
+                          return True
+                      if LEGACY_SEND[kind] in passed and legacy_date(api, kind, run, job) == day:
+                          return True
+              return False
+
+          def outputs(env, api, now):
+              kind = env["MAIL_KIND"]
+              if kind not in FILES:
+                  raise ValueError("无法识别的邮件栏目")
+              run_id = env["GITHUB_RUN_ID"]
+              if not run_id.isdecimal():
+                  raise ValueError("无效的运行编号")
+              current = api.get("actions/runs/" + run_id)
+              # Use run creation, so queued runs and retries keep the same intended issue.
+              delivery_day = instant(current["created_at"]).astimezone(BEIJING).date()
+              current["run_attempt"] = max(int(current.get("run_attempt", 1)), int(env.get("GITHUB_RUN_ATTEMPT", 1)))
+              requested = env.get("REQUESTED_DATE", "").strip() if kind == "zhejiang" else ""
+              day = date.fromisoformat(requested) if requested else delivery_day - timedelta(days=1)
+              if requested and requested != day.isoformat():
+                  raise ValueError("日期应为 YYYY-MM-DD")
+              marker = "mail-receipt-v1-" + kind + "-" + day.isoformat()
+              sent = already_sent(api, kind, day, marker, current, now)
+              release = datetime.combine(delivery_day, wall_time(7), BEIJING)
+              return {"day": day.isoformat(), "issue": day.strftime("%Y%m%d"), "release_at": str(int(release.timestamp())),
+                      "send": "false" if sent else "true", "marker": marker}
+
+          if __name__ == "__main__":
+              values = outputs(os.environ, GitHub(os.environ), datetime.now(timezone.utc))
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+                  for key, value in values.items():
+                      print(key + "=" + value, file=stream)
+              print("期号 " + values["day"] + ("，已发送，本次跳过。" if values["send"] == "false" else "，待发送。"))
+          MAIL_GUARD_PY
+
   update:
+    needs: issue
+    if: needs.issue.outputs.send == 'true'
     name: Update today xin wen lian bo
     runs-on: ubuntu-latest
     steps:
@@ -18,8 +176,10 @@ jobs:
 
       - run: npm install
       - name: 确定前一天的节目日期
+        env:
+          ISSUE_DATE: ${{ needs.issue.outputs.day }}
         run: |
-          day=$(TZ=Asia/Shanghai date --date=yesterday +%Y%m%d)
+          day=${ISSUE_DATE//-/}
           echo "NEWS_DATE=$day" >> "$GITHUB_ENV"
           echo "FILE_PATH=news/${day}.md" >> "$GITHUB_ENV"
           echo "SUBJECT_DATE=${day:0:4}年${day:4:2}月${day:6:2}日" >> "$GITHUB_ENV"
@@ -177,7 +337,22 @@ jobs:
           PYTHON
 
       # ================= 邮件处理 3：发送精美邮件 =================
-      - name: Send email with news
+      - name: 定时任务到北京时间七点再发信
+        if: github.event_name == 'schedule'
+        env:
+          RELEASE_AT: ${{ needs.issue.outputs.release_at }}
+        run: |
+          python3 - <<'RELEASE_PY'
+          import os
+          import time
+
+          wait_seconds = max(0, int(os.environ["RELEASE_AT"]) - time.time())
+          if wait_seconds:
+              print(f"材料已备好，等待 {wait_seconds:.0f} 秒到北京时间 07:00。", flush=True)
+              time.sleep(wait_seconds)
+          RELEASE_PY
+
+      - name: 发送早报 · ${{ needs.issue.outputs.day }}
         uses: dawidd6/action-send-mail@v4
         with:
           server_address: smtp.qq.com
@@ -189,6 +364,20 @@ jobs:
           from: 新闻联播小助手
           bcc: ${{ secrets.MAIL_TO }}
           html_body: file://${{ runner.temp }}/daily-email.html
+
+      - name: 写入本期发送回执
+        env:
+          ISSUE_DATE: ${{ needs.issue.outputs.day }}
+        run: echo "$ISSUE_DATE" > "$RUNNER_TEMP/daily-mail-receipt.txt"
+
+      - name: 保存成功发信回执
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.issue.outputs.marker }}
+          path: ${{ runner.temp }}/daily-mail-receipt.txt
+          if-no-files-found: error
+          retention-days: 30
 
       # ================= 最后一步：保存并推送所有变更到 GitHub =================
       # ⚠️ 必须把 git commit 和 push 放在所有文件（包括邮件HTML和RSS）都生成完毕之后！
