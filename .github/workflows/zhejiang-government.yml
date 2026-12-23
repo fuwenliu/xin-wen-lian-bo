@@ -6,6 +6,11 @@ on:
     - cron: '17,47 23 * * *'  # 北京时间 07:17 和 07:47 检查漏发
   workflow_dispatch:
     inputs:
+      wait_until_seven:
+        description: '提前备稿，等到北京时间 07:00 再发（手动补发可不勾选）'
+        type: boolean
+        required: false
+        default: false
       digest_date:
         description: '稿件发布日期（YYYY-MM-DD），留空默认北京时间昨天'
         required: false
@@ -1522,7 +1527,7 @@ jobs:
           python pair_daily.py
 
       - name: 定时任务到北京时间七点再发信
-        if: github.event_name == 'schedule'
+        if: github.event_name == 'schedule' || inputs.wait_until_seven
         env:
           RELEASE_AT: ${{ needs.issue.outputs.release_at }}
         run: |

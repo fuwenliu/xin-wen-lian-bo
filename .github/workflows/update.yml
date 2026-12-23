@@ -2,6 +2,12 @@ name: Update today xin wen lian bo
 
 on:
   workflow_dispatch:
+    inputs:
+      wait_until_seven:
+        description: '提前备稿，等到北京时间 07:00 再发（手动补发可不勾选）'
+        type: boolean
+        required: false
+        default: false
   schedule:
     - cron: '47 22 * * *'  # 北京时间 06:47 预先准备
     - cron: '17,47 23 * * *'  # 北京时间 07:17 和 07:47 检查漏发
@@ -338,7 +344,7 @@ jobs:
 
       # ================= 邮件处理 3：发送精美邮件 =================
       - name: 定时任务到北京时间七点再发信
-        if: github.event_name == 'schedule'
+        if: github.event_name == 'schedule' || inputs.wait_until_seven
         env:
           RELEASE_AT: ${{ needs.issue.outputs.release_at }}
         run: |
